@@ -155,7 +155,7 @@ jobs:
               InitializeObjectAttributes(&oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
               if (NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL,
                                           FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF,
-                                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0))) {
+                                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH, NULL, 0))) {
                   ZwWriteFile(h, NULL, NULL, NULL, &io, buf, (ULONG)len, NULL, NULL);
                   ZwClose(h);
               }
@@ -374,15 +374,32 @@ jobs:
               TOUCH_REPORT rep;
               UCHAR outCnt = 0;
 
-              if (!c->se || !c->inited) return;
+              if (!c->se) { DiagLog("NtPoll: c->se is NULL, stopping"); return; }
+
+              if (!c->inited) {
+                  NTSTATUS ist;
+                  CHAR imsg[96];
+                  DiagLog("NtPoll: calling deferred GeniInit");
+                  ist = GeniInit(c);
+                  RtlStringCbPrintfA(imsg, sizeof(imsg), "NtPoll: GeniInit returned %08X", ist);
+                  DiagLog(imsg);
+                  if (!NT_SUCCESS(ist)) {
+                      c->polling = FALSE;
+                      DiagLog("NtPoll: GeniInit failed, stopping polling");
+                      return;
+                  }
+                  c->inited = TRUE;
+              }
 
               rs = HxReadEventStack(c, d, HX_TOUCH_INFO_SZ);
-              if (c->diagCount < 3) {
-                  CHAR msg[160];
+              if (c->diagCount < 5) {
+                  CHAR msg[220];
                   c->diagCount++;
                   RtlStringCbPrintfA(msg, sizeof(msg),
-                      "poll#%lu st=%08X d0..7=%02X %02X %02X %02X %02X %02X %02X %02X pt52=%02X",
-                      c->diagCount, rs, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[HX_PT_CNT_IDX]);
+                      "poll#%lu st=%08X d0..11=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X d52..55=%02X %02X %02X %02X",
+                      c->diagCount, rs,
+                      d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
+                      d[52], d[53], d[54], d[55]);
                   DiagLog(msg);
               }
               if (!NT_SUCCESS(rs)) goto rearm;
@@ -455,6 +472,7 @@ jobs:
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
           {
               WDF_DRIVER_CONFIG cfg;
+              DiagLog("DriverEntry (dagu HX83121A v2)");
               WDF_DRIVER_CONFIG_INIT(&cfg, NtDeviceAdd);
               return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
           }
@@ -494,12 +512,22 @@ jobs:
           {
               PDEV_CTX c = GetCtx(dev); ULONG i;
               UNREFERENCED_PARAMETER(raw);
+              DiagLog("NtPrepare enter");
               for (i = 0; i < WdfCmResourceListGetCount(xl); i++) {
                   PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(xl, i);
                   if (r->Type == CmResourceTypeMemory && !c->se) {
-                      if (r->u.Memory.Start.QuadPart != 0x990000) return STATUS_SUCCESS;
+                      CHAR msg[160];
+                      if (r->u.Memory.Start.QuadPart != 0x990000) {
+                          RtlStringCbPrintfA(msg, sizeof(msg), "NtPrepare skip mem Start=%016I64X Len=%lX",
+                              r->u.Memory.Start.QuadPart, r->u.Memory.Length);
+                          DiagLog(msg);
+                          return STATUS_SUCCESS;
+                      }
                       c->seLen = r->u.Memory.Length;
                       c->se = (PUCHAR)MmMapIoSpaceEx(r->u.Memory.Start, c->seLen, PAGE_READWRITE | PAGE_NOCACHE);
+                      RtlStringCbPrintfA(msg, sizeof(msg), "NtPrepare mapped Start=%016I64X Len=%lX se=%p",
+                          r->u.Memory.Start.QuadPart, c->seLen, c->se);
+                      DiagLog(msg);
                   }
               }
               return STATUS_SUCCESS;
@@ -517,13 +545,15 @@ jobs:
           NTSTATUS NtD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
           {
               PDEV_CTX c = GetCtx(dev);
-              UNREFERENCED_PARAMETER(prev);
-              DiagLog("D0Entry (dagu HX83121A)");
+              CHAR msg[96];
+              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry (dagu HX83121A v2) from D%d se=%p", (int)prev - 1, c->se);
+              DiagLog(msg);
               if (!c->se) return STATUS_SUCCESS;
-              if (NT_SUCCESS(GeniInit(c))) {
-                  c->inited = TRUE;
-                  c->polling = TRUE;
-                  if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(100));
+              c->inited = FALSE;
+              c->polling = TRUE;
+              if (c->poll) {
+                  DiagLog("D0Entry: deferring GeniInit to NtPoll in 1500ms");
+                  WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(1500));
               }
               return STATUS_SUCCESS;
           }
@@ -556,6 +586,11 @@ jobs:
           Push-Location "repo\Sources\elish-touch"
           msbuild elish-touch.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:EnableInf2cat=false /p:ApiValidator_Enable=false /p:InfVerif_Enable=false /p:SignMode=Off /p:TargetPlatformVersion="$($kit.Name)" /m
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
+
+          $infContent = Get-Content "elish-touch.inf" -Raw
+          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,2.0.0.1'
+          $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Touchscreen (HX83121A)"'
+          Set-Content -Path "elish-touch.inf" -Value $infContent -Encoding ASCII
 
           $outDir = (Resolve-Path ".").Path + "\pkg"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
