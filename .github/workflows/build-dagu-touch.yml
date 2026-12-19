@@ -188,7 +188,7 @@ jobs:
               wr(c, SE_DMA_GENERAL_CFG, rd(c, SE_DMA_GENERAL_CFG) | 0xFu);
               wr(c, GENI_OUTPUT_CTRL, 0x7F);
               DiagLog("G1");
-              wr(c, GENI_FORCE_DEFAULT_REG, 1);
+              /* GENI_FORCE_DEFAULT_REG (0x020) triggers a hard reset/hang on dagu; omit it */
               DiagLog("G2");
 
               wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF); wr(c, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFF);
@@ -499,7 +499,7 @@ jobs:
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
           {
               WDF_DRIVER_CONFIG cfg;
-              DiagLog("DriverEntry (dagu HX83121A v3)");
+              DiagLog("DriverEntry (dagu HX83121A v4)");
               WDF_DRIVER_CONFIG_INIT(&cfg, NtDeviceAdd);
               return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
           }
@@ -573,7 +573,7 @@ jobs:
           {
               PDEV_CTX c = GetCtx(dev);
               CHAR msg[96];
-              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry (dagu HX83121A v2) from D%d se=%p", (int)prev - 1, c->se);
+              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry (dagu HX83121A v4) from D%d se=%p", (int)prev - 1, c->se);
               DiagLog(msg);
               if (!c->se) return STATUS_SUCCESS;
               c->inited = FALSE;
@@ -615,7 +615,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/19/2026,2.0.0.2'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/19/2026,2.0.0.3'
           $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Touchscreen (HX83121A)"'
           Set-Content -Path "elish-touch.inf" -Value $infContent -Encoding ASCII
 
