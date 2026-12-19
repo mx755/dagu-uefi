@@ -179,17 +179,11 @@ jobs:
           static NTSTATUS GeniInit(PDEV_CTX c)
           {
               ULONG fw = rd(c, GENI_FW_REVISION_RO), proto = (fw >> 8) & 0xFF;
-              CHAR msg[128];
-              RtlStringCbPrintfA(msg, sizeof(msg), "GeniInit fw=%08X proto=%lu", fw, proto);
-              DiagLog(msg);
               if (proto != 1) return STATUS_DEVICE_CONFIGURATION_ERROR;
 
               wr(c, GENI_CGC_CTRL, rd(c, GENI_CGC_CTRL) | 0x7F);
               wr(c, SE_DMA_GENERAL_CFG, rd(c, SE_DMA_GENERAL_CFG) | 0xFu);
               wr(c, GENI_OUTPUT_CTRL, 0x7F);
-              DiagLog("G1");
-              /* GENI_FORCE_DEFAULT_REG (0x020) triggers a hard reset/hang on dagu; omit it */
-              DiagLog("G2");
 
               wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF); wr(c, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFF);
               wr(c, SE_DMA_TX_IRQ_CLR, 0xFFFFFFFF); wr(c, SE_DMA_RX_IRQ_CLR, 0xFFFFFFFF);
@@ -197,11 +191,9 @@ jobs:
               wr(c, SE_GENI_RX_RFR_WATERMARK_REG, 14);
               wr(c, SE_GSI_EVENT_EN, 0);
               wr(c, SE_GENI_DMA_MODE_EN, rd(c, SE_GENI_DMA_MODE_EN) & ~1u);
-              wr(c, SE_IRQ_EN, 0); /* Polled mode: keep GIC interrupts disabled */
+              wr(c, SE_IRQ_EN, 0);
               wr(c, SE_GENI_M_IRQ_EN, M_CMD_DONE | M_CMD_ERR_MASK | M_RX_FIFO_WM | M_RX_FIFO_LAST);
-              DiagLog("G3");
 
-              /* Himax HX83121A uses SPI_MODE_3: CPOL=1, CPHA=1, 8-bit words, CS0 */
               wr(c, SE_SPI_LOOPBACK, 0);
               wr(c, SE_SPI_DEMUX_SEL, 0);
               wr(c, SE_SPI_DEMUX_OUTPUT_INV, 0);
@@ -212,11 +204,9 @@ jobs:
               wr(c, SE_SPI_PRE_POST_CMD_DLY, 0);
               GeniPacking8(c);
 
-              /* Clock: XO 19.2 MHz / 4 = 4.8 MHz */
               wr(c, GENI_CLK_SEL, 0);
-              wr(c, GENI_SER_M_CLK_CFG, (4u << 4) | 1u);
-              wr(c, GENI_SER_S_CLK_CFG, (4u << 4) | 1u);
-              DiagLog("G4");
+              wr(c, GENI_SER_M_CLK_CFG, (2u << 4) | 1u);
+              wr(c, GENI_SER_S_CLK_CFG, (2u << 4) | 1u);
               return STATUS_SUCCESS;
           }
 
@@ -378,22 +368,7 @@ jobs:
               TOUCH_REPORT rep;
               UCHAR outCnt = 0;
 
-              if (!c->se) { DiagLog("NtPoll: c->se is NULL, stopping"); return; }
-
-              if (!c->inited) {
-                  NTSTATUS ist;
-                  CHAR imsg[96];
-                  DiagLog("NtPoll: calling deferred GeniInit");
-                  ist = GeniInit(c);
-                  RtlStringCbPrintfA(imsg, sizeof(imsg), "NtPoll: GeniInit returned %08X", ist);
-                  DiagLog(imsg);
-                  if (!NT_SUCCESS(ist)) {
-                      c->polling = FALSE;
-                      DiagLog("NtPoll: GeniInit failed, stopping polling");
-                      return;
-                  }
-                  c->inited = TRUE;
-              }
+              if (!c->se || !c->inited) return;
 
               rs = HxReadEventStack(c, d, HX_TOUCH_INFO_SZ);
               if (c->diagCount < 5) {
@@ -499,7 +474,7 @@ jobs:
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
           {
               WDF_DRIVER_CONFIG cfg;
-              DiagLog("DriverEntry (dagu HX83121A v4)");
+              DiagLog("DriverEntry (dagu HX83121A v5)");
               WDF_DRIVER_CONFIG_INIT(&cfg, NtDeviceAdd);
               return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
           }
@@ -572,15 +547,18 @@ jobs:
           NTSTATUS NtD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
           {
               PDEV_CTX c = GetCtx(dev);
-              CHAR msg[96];
-              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry (dagu HX83121A v4) from D%d se=%p", (int)prev - 1, c->se);
-              DiagLog(msg);
+              NTSTATUS ist;
+              CHAR msg[128];
+              UNREFERENCED_PARAMETER(prev);
               if (!c->se) return STATUS_SUCCESS;
-              c->inited = FALSE;
-              c->polling = TRUE;
-              if (c->poll) {
-                  DiagLog("D0Entry: deferring GeniInit to NtPoll in 1500ms");
-                  WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(1500));
+              (VOID)WdfDeviceStopIdle(dev, FALSE);
+              ist = GeniInit(c);
+              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v5 from D%d se=%p GeniInit=%08X", (int)prev - 1, c->se, ist);
+              DiagLog(msg);
+              if (NT_SUCCESS(ist)) {
+                  c->inited = TRUE;
+                  c->polling = TRUE;
+                  if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(200));
               }
               return STATUS_SUCCESS;
           }
@@ -589,8 +567,10 @@ jobs:
           {
               PDEV_CTX c = GetCtx(dev);
               UNREFERENCED_PARAMETER(target);
+              DiagLog("D0Exit");
               c->polling = FALSE;
               if (c->poll) WdfTimerStop(c->poll, TRUE);
+              WdfDeviceResumeIdle(dev);
               return STATUS_SUCCESS;
           }
           '@
@@ -615,7 +595,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/19/2026,2.0.0.3'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/19/2026,2.0.0.4'
           $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Touchscreen (HX83121A)"'
           Set-Content -Path "elish-touch.inf" -Value $infContent -Encoding ASCII
 
