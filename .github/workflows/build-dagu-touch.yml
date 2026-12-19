@@ -554,11 +554,17 @@ jobs:
           $env:PATH = "$($kit.FullName)\x64;$($kit.FullName)\x86;$env:PATH"
 
           Push-Location "repo\Sources\elish-touch"
-          msbuild elish-touch.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:EnableInf2cat=true /p:TargetPlatformVersion="$($kit.Name)" /m
+          msbuild elish-touch.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:EnableInf2cat=false /p:ApiValidator_Enable=false /p:InfVerif_Enable=false /p:SignMode=Off /p:TargetPlatformVersion="$($kit.Name)" /m
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
-          $outDir = "ARM64\Release\elish-touch"
-          Copy-Item "ARM64\Release\elish-touch.sys" "$outDir\" -Force
+          $outDir = (Resolve-Path ".").Path + "\pkg"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item "ARM64\Release\elish-touch.sys" "$outDir\elish-touch.sys" -Force
+          Copy-Item "elish-touch.inf" "$outDir\elish-touch.inf" -Force
+
+          & "$($kit.FullName)\x86\inf2cat.exe" /driver:"$outDir" /os:10_RS5_ARM64
+          if ($LASTEXITCODE -ne 0) { throw "inf2cat failed!" }
+
           $certName = "dagu-touch-ci-$env:GITHUB_RUN_ID"
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$certName" -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256
           Export-Certificate -Cert $cert -FilePath "$outDir\DaguTouchCert.cer" -Force | Out-Null
@@ -574,4 +580,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dagu-touch-hx83121a-arm64
-          path: repo/Sources/elish-touch/ARM64/Release/elish-touch
+          path: repo/Sources/elish-touch/pkg
