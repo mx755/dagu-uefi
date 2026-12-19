@@ -187,7 +187,9 @@ jobs:
               wr(c, GENI_CGC_CTRL, rd(c, GENI_CGC_CTRL) | 0x7F);
               wr(c, SE_DMA_GENERAL_CFG, rd(c, SE_DMA_GENERAL_CFG) | 0xFu);
               wr(c, GENI_OUTPUT_CTRL, 0x7F);
+              DiagLog("G1");
               wr(c, GENI_FORCE_DEFAULT_REG, 1);
+              DiagLog("G2");
 
               wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF); wr(c, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFF);
               wr(c, SE_DMA_TX_IRQ_CLR, 0xFFFFFFFF); wr(c, SE_DMA_RX_IRQ_CLR, 0xFFFFFFFF);
@@ -195,8 +197,9 @@ jobs:
               wr(c, SE_GENI_RX_RFR_WATERMARK_REG, 14);
               wr(c, SE_GSI_EVENT_EN, 0);
               wr(c, SE_GENI_DMA_MODE_EN, rd(c, SE_GENI_DMA_MODE_EN) & ~1u);
-              wr(c, SE_IRQ_EN, rd(c, SE_IRQ_EN) | (1u << 2) | (1u << 3));
-              wr(c, SE_GENI_M_IRQ_EN, rd(c, SE_GENI_M_IRQ_EN) | M_CMD_DONE | M_CMD_ERR_MASK | M_RX_FIFO_WM | M_RX_FIFO_LAST | M_TX_FIFO_WM);
+              wr(c, SE_IRQ_EN, 0); /* Polled mode: keep GIC interrupts disabled */
+              wr(c, SE_GENI_M_IRQ_EN, M_CMD_DONE | M_CMD_ERR_MASK | M_RX_FIFO_WM | M_RX_FIFO_LAST);
+              DiagLog("G3");
 
               /* Himax HX83121A uses SPI_MODE_3: CPOL=1, CPHA=1, 8-bit words, CS0 */
               wr(c, SE_SPI_LOOPBACK, 0);
@@ -213,6 +216,7 @@ jobs:
               wr(c, GENI_CLK_SEL, 0);
               wr(c, GENI_SER_M_CLK_CFG, (4u << 4) | 1u);
               wr(c, GENI_SER_S_CLK_CFG, (4u << 4) | 1u);
+              DiagLog("G4");
               return STATUS_SUCCESS;
           }
 
@@ -396,11 +400,34 @@ jobs:
                   CHAR msg[220];
                   c->diagCount++;
                   RtlStringCbPrintfA(msg, sizeof(msg),
-                      "poll#%lu st=%08X d0..11=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X d52..55=%02X %02X %02X %02X",
+                      "poll#%lu(m3) st=%08X d0..11=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X d52..55=%02X %02X %02X %02X",
                       c->diagCount, rs,
                       d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
                       d[52], d[53], d[54], d[55]);
                   DiagLog(msg);
+                  if (c->diagCount == 1) {
+                      ULONG z = 1, ff = 1, k;
+                      for (k = 0; k < HX_TOUCH_INFO_SZ; k++) {
+                          if (d[k] != 0x00) z = 0;
+                          if (d[k] != 0xFF) ff = 0;
+                      }
+                      if (z || ff) {
+                          UCHAR d0[HX_TOUCH_INFO_SZ] = { 0 };
+                          NTSTATUS rs0;
+                          wr(c, SE_SPI_CPHA, 0);
+                          wr(c, SE_SPI_CPOL, 0);
+                          rs0 = HxReadEventStack(c, d0, HX_TOUCH_INFO_SZ);
+                          RtlStringCbPrintfA(msg, sizeof(msg),
+                              "poll#1(m0) st=%08X d0..11=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X d52..55=%02X %02X %02X %02X",
+                              rs0,
+                              d0[0], d0[1], d0[2], d0[3], d0[4], d0[5], d0[6], d0[7], d0[8], d0[9], d0[10], d0[11],
+                              d0[52], d0[53], d0[54], d0[55]);
+                          DiagLog(msg);
+                          /* Restore mode 3 */
+                          wr(c, SE_SPI_CPHA, 1);
+                          wr(c, SE_SPI_CPOL, 1);
+                      }
+                  }
               }
               if (!NT_SUCCESS(rs)) goto rearm;
 
@@ -472,7 +499,7 @@ jobs:
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
           {
               WDF_DRIVER_CONFIG cfg;
-              DiagLog("DriverEntry (dagu HX83121A v2)");
+              DiagLog("DriverEntry (dagu HX83121A v3)");
               WDF_DRIVER_CONFIG_INIT(&cfg, NtDeviceAdd);
               return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
           }
@@ -588,7 +615,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/19/2026,2.0.0.1'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/19/2026,2.0.0.2'
           $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Touchscreen (HX83121A)"'
           Set-Content -Path "elish-touch.inf" -Value $infContent -Encoding ASCII
 
