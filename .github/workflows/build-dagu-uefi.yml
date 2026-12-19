@@ -1,0 +1,91 @@
+name: Build Xiaomi Pad 5 Pro 12.4 (dagu) UEFI
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-dagu-uefi.yml"
+
+env:
+  WM_CI_BUILD: true
+
+jobs:
+  build-dagu:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Clone Project-Aloha/mu_aloha_platforms
+        run: |
+          git clone --depth=1 https://github.com/Project-Aloha/mu_aloha_platforms.git mu_aloha_platforms
+
+      - name: Sparse-checkout xiaomi-dagu stock XBL UEFI binaries
+        run: |
+          git clone --depth=1 --filter=blob:none --sparse https://github.com/Project-Aloha/UEFIFirmwareBackup.git uefi_backup
+          cd uefi_backup
+          git sparse-checkout set xiaomi-dagu/BOOT.XF.3.2-00304-SM8250-2
+
+      - name: Assemble Platforms/KonaPkg/Device/xiaomi-dagu
+        run: |
+          set -euo pipefail
+          DEV_DIR="mu_aloha_platforms/Platforms/KonaPkg/Device/xiaomi-dagu"
+          PIPA_DIR="mu_aloha_platforms/Platforms/KonaPkg/Device/xiaomi-pipa"
+
+          # Start from KonaPkg SM8250-AC tablet template (xiaomi-pipa)
+          cp -a "$PIPA_DIR" "$DEV_DIR"
+
+          # Replace Binaries with xiaomi-dagu stock BOOT.XF.3.2-00304-SM8250-2 dump
+          rm -rf "$DEV_DIR/Binaries"
+          mkdir -p "$DEV_DIR/Binaries"
+          cp -a uefi_backup/xiaomi-dagu/BOOT.XF.3.2-00304-SM8250-2/* "$DEV_DIR/Binaries/"
+          rm -f "$DEV_DIR/Binaries/APRIORI.inc" "$DEV_DIR/Binaries/DXE.inc" "$DEV_DIR/Binaries/DXE.dsc.inc"
+
+          # Replace Android DTB with xiaomi-dagu DTB
+          rm -f "$DEV_DIR/DeviceTreeBlob/Android/android-pipa.dtb"
+          curl -fSL "https://raw.githubusercontent.com/RainGreenleaf/OFRP-device_xiaomi_dagu/dagu/prebuilt/dtb" \
+            -o "$DEV_DIR/DeviceTreeBlob/Android/android-dagu.dtb"
+          ls -lh "$DEV_DIR/DeviceTreeBlob/Android/android-dagu.dtb"
+
+          # Configure xiaomi-dagu panel (L81A 1600x2560) and SMBIOS info
+          cat << 'EOF' > "$DEV_DIR/PcdsFixedAtBuild.dsc.inc"
+          [PcdsFixedAtBuild.common]
+          gAndromedaPkgTokenSpaceGuid.PcdMipiFrameBufferWidth|1600
+          gAndromedaPkgTokenSpaceGuid.PcdMipiFrameBufferHeight|2560
+
+          # Smbios Info
+          gAndromedaPkgTokenSpaceGuid.PcdSmbiosSystemBrand|"Xiaomi"
+          gAndromedaPkgTokenSpaceGuid.PcdSmbiosSystemModel|"Pad 5 Pro 12.4"
+          gAndromedaPkgTokenSpaceGuid.PcdSmbiosSystemRetailModel|"dagu"
+          gAndromedaPkgTokenSpaceGuid.PcdSmbiosSystemRetailSku|"MP"
+
+          gAndromedaPkgTokenSpaceGuid.PcdABLProduct|"Xiaomi Pad 5 Pro 12.4"
+
+          [PcdsDynamicDefault.common]
+          gEfiMdeModulePkgTokenSpaceGuid.PcdVideoHorizontalResolution|1600
+          gEfiMdeModulePkgTokenSpaceGuid.PcdVideoVerticalResolution|2560
+          gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoHorizontalResolution|1600
+          gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoVerticalResolution|2560
+          gEfiMdeModulePkgTokenSpaceGuid.PcdSetupConOutColumn|200 # = 1600 / EFI_GLYPH_WIDTH(8)
+          gEfiMdeModulePkgTokenSpaceGuid.PcdSetupConOutRow|134    # = 2560 / EFI_GLYPH_HEIGHT(19)
+          gEfiMdeModulePkgTokenSpaceGuid.PcdConOutColumn|200      # = 1600 / EFI_GLYPH_WIDTH(8)
+          gEfiMdeModulePkgTokenSpaceGuid.PcdConOutRow|134         # = 2560 / EFI_GLYPH_HEIGHT(19)
+          EOF
+
+      - name: Setup build environment and compile xiaomi-dagu UEFI
+        working-directory: mu_aloha_platforms
+        run: |
+          bash scripts/ci_setup.sh
+          ./build_uefi.py -d xiaomi-dagu
+
+      - name: Verify generated UEFI images
+        working-directory: mu_aloha_platforms
+        run: |
+          set -euo pipefail
+          ls -lh Build/KonaPkg/ci_artifacts/xiaomi-dagu/
+          sha256sum Build/KonaPkg/ci_artifacts/xiaomi-dagu/*
+
+      - name: Upload xiaomi-dagu UEFI Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: uefi-images-xiaomi-dagu
+          path: mu_aloha_platforms/Build/KonaPkg/ci_artifacts/xiaomi-dagu
+          compression-level: 9
