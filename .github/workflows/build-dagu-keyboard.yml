@@ -401,34 +401,35 @@ jobs:
               if (!c->se || !c->inited) return;
 
               irq = ReadGpioIn(TLMM_NORTH, 83);
-              if (irq == 0 || c->diagLogs < 3) {
-                  (VOID)GeniI2cWrite(c, NANOSIC_ADDR, &reg, 1);
+              if (irq == 0 || c->diagLogs < 2) {
+                  KeStallExecutionProcessor(300);
                   st = GeniI2cRead(c, NANOSIC_ADDR, buf, 64);
-                  if (c->diagLogs < 8) {
-                      CHAR msg[200];
+                  if (NT_SUCCESS(st) && buf[0] == 0x57 && buf[2] != 0 && c->diagLogs < 15) {
+                      CHAR msg[240];
                       c->diagLogs++;
                       RtlStringCbPrintfA(msg, sizeof(msg),
-                          "i2c#%lu irq=%lu st=%08X d0..11=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
-                          c->diagLogs, irq, st,
-                          buf[0], buf[1], buf[2], buf[3], buf[4], buf[5],
-                          buf[6], buf[7], buf[8], buf[9], buf[10], buf[11]);
+                          "PKT#%lu irq=%lu d0..15=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                          c->diagLogs, irq,
+                          buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                          buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]);
                       DiagLog(msg);
                   }
                   if (NT_SUCCESS(st) && buf[0] == 0x57 && (buf[2] == 0x39 || buf[2] == 0x4A || buf[2] == 0x5B || buf[2] == 0x6C)) {
-                      if (buf[3] == 0x05) {
+                      ULONG off = (buf[3] == 0x00 && buf[4] != 0x00) ? 4u : 3u;
+                      if (buf[off] == 0x05) {
                           KBD_REPORT kr;
                           kr.rid = RID_KBD;
-                          kr.mod = buf[4];
-                          kr.res = buf[5];
-                          RtlCopyMemory(kr.keys, &buf[6], 6);
+                          kr.mod = buf[off + 1];
+                          kr.res = buf[off + 2];
+                          RtlCopyMemory(kr.keys, &buf[off + 3], 6);
                           SendHidReport(c, &kr, sizeof(kr));
-                      } else if (buf[3] == 0x02) {
+                      } else if (buf[off] == 0x02) {
                           MOUSE_REPORT mr;
                           mr.rid = RID_MOUSE;
-                          mr.btn = buf[4];
-                          mr.dx = (CHAR)buf[5];
-                          mr.dy = (CHAR)buf[6];
-                          mr.wheel = (CHAR)buf[7];
+                          mr.btn = buf[off + 1];
+                          mr.dx = (CHAR)buf[off + 2];
+                          mr.dy = (CHAR)buf[off + 3];
+                          mr.wheel = (CHAR)buf[off + 4];
                           SendHidReport(c, &mr, sizeof(mr));
                       }
                   }
@@ -528,7 +529,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,1.0.0.4'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,1.0.0.5'
           $infContent = $infContent -replace 'CatalogFile\s*=.*', 'CatalogFile = dagu-kb.cat'
           $infContent = $infContent -replace 'elish-touch\.sys', 'dagu-kb.sys'
           $infContent = $infContent -replace '"elish-touch"', '"dagu-kb"'
