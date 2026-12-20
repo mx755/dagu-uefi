@@ -458,14 +458,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,1.0.0.1'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,1.0.0.2'
+          $infContent = $infContent -replace 'CatalogFile\s*=.*', 'CatalogFile = dagu-kb.cat'
+          $infContent = $infContent -replace 'elish-touch\.sys', 'dagu-kb.sys'
+          $infContent = $infContent -replace '"elish-touch"', '"dagu-kb"'
+          $infContent = $infContent -replace '\belish-touch\b', 'dagu-kb'
           $infContent = $infContent -replace 'ACPI\\QCOM250F', 'ROOT\DAGU_KB'
           $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Magnetic Keyboard (Nanosic 803)"'
           Set-Content -Path "dagu-keyboard.inf" -Value $infContent -Encoding ASCII
 
           $outDir = (Resolve-Path ".").Path + "\pkg"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          Copy-Item "ARM64\Release\elish-touch.sys" "$outDir\elish-touch.sys" -Force
+          Copy-Item "ARM64\Release\elish-touch.sys" "$outDir\dagu-kb.sys" -Force
           Copy-Item "dagu-keyboard.inf" "$outDir\dagu-keyboard.inf" -Force
 
           & "$($kit.FullName)\x86\inf2cat.exe" /driver:"$outDir" /os:10_RS5_ARM64
@@ -475,8 +479,8 @@ jobs:
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$certName" -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256
           Export-Certificate -Cert $cert -FilePath "$outDir\DaguKbCert.cer" -Force | Out-Null
 
-          signtool sign /v /fd SHA256 /n "$certName" "$outDir\elish-touch.sys"
-          signtool sign /v /fd SHA256 /n "$certName" "$outDir\elish-touch.cat"
+          signtool sign /v /fd SHA256 /n "$certName" "$outDir\dagu-kb.sys"
+          signtool sign /v /fd SHA256 /n "$certName" "$outDir\dagu-kb.cat"
           Pop-Location
 
       - name: Upload dagu-keyboard ARM64 Driver Artifact
