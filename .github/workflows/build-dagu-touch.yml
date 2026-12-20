@@ -21,12 +21,12 @@ jobs:
         with:
           vs-version: '[17.0,18.0)'
 
-      - name: Write Himax HX83121A SPI KMDF HID Touch Driver (dagu v6)
+      - name: Write Himax HX83121A SPI KMDF HID Touch Driver (dagu v7)
         shell: pwsh
         run: |
           $code = @'
           /*
-           * dagu-touch.c - Xiaomi Pad 5 Pro 12.4 (dagu) Himax HX83121A SPI HID Multi-Touch Driver (v6)
+           * dagu-touch.c - Xiaomi Pad 5 Pro 12.4 (dagu) Himax HX83121A SPI HID Multi-Touch Driver (v7)
            * Bus: QUP0 SE4 GENI SPI (0x00990000, ACPI\QCOM250F), SPI_MODE_3 (CPOL=BIT(2)=4, CPHA=BIT(0)=1)
            * Clocks: GCC 0x00152008 bits 6,7,8,9,14 (m_ahb, s_ahb, core, core_2x, s4_clk), CBCR 0x001174CC
            * Panel: L81A 1600x2560, 10-point multi-touch, on-chip flash (TOUCH_VER B9)
@@ -145,6 +145,7 @@ jobs:
               USHORT lx[MAX_CONTACTS];
               USHORT ly[MAX_CONTACTS];
               ULONG diagCount;
+              ULONG rawTouchLogs;
               BOOLEAN touchLogged;
           } DEV_CTX, *PDEV_CTX;
           WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
@@ -460,19 +461,17 @@ jobs:
               return (z || ff) ? TRUE : FALSE;
           }
 
-          static VOID ProbeMode(PDEV_CTX c, PCSTR tag, ULONG cpha, ULONG cpol)
+          static VOID ProbeMode3Once(PDEV_CTX c)
           {
               UCHAR r13 = 0, id[4] = { 0 }, ev[HX_TOUCH_INFO_SZ] = { 0 };
               NTSTATUS s1, s2, s3;
               CHAR msg[240];
-              wr(c, SE_SPI_CPHA, cpha);
-              wr(c, SE_SPI_CPOL, cpol);
               s1 = HxBusRead(c, 0x13, &r13, 1);
               s2 = HxRegRead32(c, 0x900000D0u, id);
               s3 = HxReadEventStack(c, ev, HX_TOUCH_INFO_SZ);
               RtlStringCbPrintfA(msg, sizeof(msg),
-                  "probe(%s) r13=%02X(%08X) id=%02X %02X %02X %02X(%08X) ev(%08X)=%02X %02X %02X %02X %02X %02X %02X %02X pt52=%02X %02X %02X %02X",
-                  tag, r13, s1, id[3], id[2], id[1], id[0], s2, s3,
+                  "probe(m3) r13=%02X(%08X) id=%02X %02X %02X %02X(%08X) ev(%08X)=%02X %02X %02X %02X %02X %02X %02X %02X pt52=%02X %02X %02X %02X",
+                  r13, s1, id[3], id[2], id[1], id[0], s2, s3,
                   ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7],
                   ev[52], ev[53], ev[54], ev[55]);
               DiagLog(msg);
@@ -580,12 +579,7 @@ jobs:
 
               if (c->diagCount == 0) {
                   c->diagCount = 1;
-                  ProbeMode(c, "m3", SPI_CPHA_BIT, SPI_CPOL_BIT);
-                  ProbeMode(c, "m1", SPI_CPHA_BIT, 0);
-                  ProbeMode(c, "m0", 0, 0);
-                  /* Restore Mode 3 for polling */
-                  wr(c, SE_SPI_CPHA, SPI_CPHA_BIT);
-                  wr(c, SE_SPI_CPOL, SPI_CPOL_BIT);
+                  ProbeMode3Once(c);
               }
 
               rs = HxReadEventStack(c, d, HX_TOUCH_INFO_SZ);
@@ -606,6 +600,16 @@ jobs:
                   sum68 += d[i];
                   if (i < HX_COORD_SZ) sum56 += d[i];
               }
+              if ((d[0] != 0xFF || d[HX_PT_CNT_IDX] != 0xFF) && c->rawTouchLogs < 5) {
+                  CHAR msg[220];
+                  c->rawTouchLogs++;
+                  RtlStringCbPrintfA(msg, sizeof(msg),
+                      "TOUCHRAW#%lu sum56=%02lX sum68=%02lX d0..7=%02X %02X %02X %02X %02X %02X %02X %02X d52..55=%02X %02X %02X %02X",
+                      c->rawTouchLogs, (sum56 & 0xFF), (sum68 & 0xFF),
+                      d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+                      d[52], d[53], d[54], d[55]);
+                  DiagLog(msg);
+              }
               if (((sum56 & 0xFF) != 0) && ((sum68 & 0xFF) != 0)) goto rearm;
 
               if (d[HX_PT_CNT_IDX] != 0xFF) {
@@ -617,11 +621,18 @@ jobs:
                   for (i = 0; i < MAX_CONTACTS; i++) {
                       USHORT x = (USHORT)(((USHORT)d[i * 4] << 8) | d[i * 4 + 1]);
                       USHORT y = (USHORT)(((USHORT)d[i * 4 + 2] << 8) | d[i * 4 + 3]);
-                      if (x < 1600 && y < 2560) {
-                          curDown[i] = 1;
-                          curX[i] = x;
-                          curY[i] = y;
+                      if (x == 0xFFFF || y == 0xFFFF) continue;
+                      if (x >= 1600 || y >= 2560) {
+                          if (x < 16000 && y < 25600) {
+                              x = (USHORT)(x / 10);
+                              y = (USHORT)(y / 10);
+                          } else {
+                              continue;
+                          }
                       }
+                      curDown[i] = 1;
+                      curX[i] = x;
+                      curY[i] = y;
                   }
               }
 
@@ -667,7 +678,7 @@ jobs:
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
           {
               WDF_DRIVER_CONFIG cfg;
-              DiagLog("DriverEntry (dagu HX83121A v6)");
+              DiagLog("DriverEntry (dagu HX83121A v7)");
               WDF_DRIVER_CONFIG_INIT(&cfg, NtDeviceAdd);
               return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
           }
@@ -742,11 +753,11 @@ jobs:
               PDEV_CTX c = GetCtx(dev);
               NTSTATUS ist;
               CHAR msg[128];
-              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v6 enter from D%d se=%p", (int)prev - 1, c->se);
+              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v7 enter from D%d se=%p", (int)prev - 1, c->se);
               DiagLog(msg);
               if (!c->se) return STATUS_SUCCESS;
               ist = GeniInit(c);
-              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v6 GeniInit=%08X", ist);
+              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v7 GeniInit=%08X", ist);
               DiagLog(msg);
               if (NT_SUCCESS(ist)) {
                   c->inited = TRUE;
@@ -788,7 +799,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,2.0.0.5'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,2.0.0.6'
           $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Touchscreen (HX83121A)"'
           Set-Content -Path "elish-touch.inf" -Value $infContent -Encoding ASCII
 
