@@ -21,12 +21,12 @@ jobs:
         with:
           vs-version: '[17.0,18.0)'
 
-      - name: Write Himax HX83121A SPI KMDF HID Touch Driver (dagu v8)
+      - name: Write Himax HX83121A SPI KMDF HID Touch Driver (dagu v9)
         shell: pwsh
         run: |
           $code = @'
           /*
-           * dagu-touch.c - Xiaomi Pad 5 Pro 12.4 (dagu) Himax HX83121A SPI HID Multi-Touch Driver (v8)
+           * dagu-touch.c - Xiaomi Pad 5 Pro 12.4 (dagu) Himax HX83121A SPI HID Multi-Touch Driver (v9)
            * Bus: QUP0 SE4 GENI SPI (0x00990000, ACPI\QCOM250F), SPI_MODE_3 (CPOL=BIT(2)=4, CPHA=BIT(0)=1)
            * Clocks: GCC 0x00152008 bits 6,7,8,9,14 (m_ahb, s_ahb, core, core_2x, s4_clk), CBCR 0x001174CC
            * Panel: L81A 1600x2560, 10-point multi-touch, on-chip flash (TOUCH_VER B9)
@@ -476,50 +476,79 @@ jobs:
               d.QuadPart = -250000LL; /* 25 ms low */
               KeDelayExecutionThread(KernelMode, FALSE, &d);
               WRITE_REGISTER_ULONG((volatile ULONG *)(p100 + 4), 2u);
-              d.QuadPart = -800000LL; /* 80 ms high */
+              d.QuadPart = -3000000LL; /* 300 ms high for FW boot */
               KeDelayExecutionThread(KernelMode, FALSE, &d);
               MmUnmapIoSpace(p100, 0x1000);
-              DiagLog("HxPinReset100: pulsed LOW 25ms -> HIGH 80ms");
+              DiagLog("HxPinReset100: pulsed LOW 25ms -> HIGH 300ms");
           }
 
-          static NTSTATUS HxReadEventStackNoBurst(PDEV_CTX c, UCHAR *buf, ULONG len)
+          static VOID LogChipRegs(PDEV_CTX c, PCSTR tag)
           {
-              if (len > HX_TOUCH_INFO_SZ) return STATUS_INVALID_PARAMETER;
-              return HxBusRead(c, 0x30, buf, len);
+              UCHAR r13 = 0, id[4] = { 0 }, cs[4] = { 0 }, re[4] = { 0 }, fw[4] = { 0 }, ev[HX_TOUCH_INFO_SZ] = { 0 };
+              NTSTATUS s1, s2, s3, s4, s5, s6;
+              CHAR msg[256];
+              s1 = HxBusRead(c, 0x13, &r13, 1);
+              s2 = HxRegRead32(c, 0x900000D0u, id);
+              s3 = HxRegRead32(c, 0x900000A8u, cs);
+              s4 = HxRegRead32(c, 0x900000E4u, re);
+              s5 = HxRegRead32(c, 0x10007004u, fw);
+              s6 = HxReadEventStack(c, ev, HX_TOUCH_INFO_SZ);
+              RtlStringCbPrintfA(msg, sizeof(msg),
+                  "[%s] r13=%02X(%08X) id=%02X%02X%02X cs=%02X(%08X) re=%02X%02X fw=%02X%02X%02X%02X ev(%08X)=%02X %02X %02X %02X pt52=%02X %02X %02X %02X",
+                  tag, r13, s1, id[3], id[2], id[1], cs[0], s3, re[0], re[1],
+                  fw[0], fw[1], fw[2], fw[3], s6,
+                  ev[0], ev[1], ev[2], ev[3],
+                  ev[52], ev[53], ev[54], ev[55]);
+              UNREFERENCED_PARAMETER(s2);
+              UNREFERENCED_PARAMETER(s4);
+              UNREFERENCED_PARAMETER(s5);
+              DiagLog(msg);
+          }
+
+          static VOID HxReadEventStackNoBurst(PDEV_CTX c, UCHAR *buf, ULONG len, NTSTATUS *outSt)
+          {
+              *outSt = HxBusRead(c, 0x30, buf, len);
           }
 
           static VOID ProbeMode3Once(PDEV_CTX c)
           {
-              UCHAR r13 = 0, id[4] = { 0 }, ev[HX_TOUCH_INFO_SZ] = { 0 }, ev2[HX_TOUCH_INFO_SZ] = { 0 };
-              NTSTATUS s1, s2, s3, s4;
-              CHAR msg[256];
+              UCHAR cs[4] = { 0 };
+              LARGE_INTEGER d;
 
-              /* Reset HX83121A cleanly into active firmware sensing mode */
+              /* 1. Inspect pre-reset state */
+              LogChipRegs(c, "preRst");
+
+              /* 2. Hardware pin reset via GPIO 100 and wait 300ms */
               HxPinReset100();
+              LogChipRegs(c, "postRst");
 
-              s1 = HxBusRead(c, 0x13, &r13, 1);
-              s3 = HxReadEventStackNoBurst(c, ev, HX_TOUCH_INFO_SZ);
-              RtlStringCbPrintfA(msg, sizeof(msg),
-                  "afterRst noBurst: r13=%02X(%08X) ev(%08X)=%02X %02X %02X %02X %02X %02X %02X %02X pt52=%02X %02X %02X %02X",
-                  r13, s1, s3,
-                  ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7],
-                  ev[52], ev[53], ev[54], ev[55]);
-              DiagLog(msg);
+              /* 3. If central_state is 0x0C (safe mode) or not 0x05, send interface_on + clear password (sense_on) */
+              (VOID)HxRegRead32(c, 0x900000A8u, cs);
+              if (cs[0] != 0x05) {
+                  UCHAR clr[4] = { 0 };
+                  (VOID)HxBusWrite1(c, 0x13, 0x31);
+                  (VOID)HxBusWrite1(c, 0x0D, 0x10);
+                  (VOID)HxBusWrite(c, 0x00, clr, 4);
+                  (VOID)HxBusWrite1(c, 0x31, 0x00);
+                  (VOID)HxBusWrite1(c, 0x32, 0x00);
+                  d.QuadPart = -1000000LL; /* 100 ms */
+                  KeDelayExecutionThread(KernelMode, FALSE, &d);
+                  LogChipRegs(c, "postSenseOn");
+              }
 
-              s4 = HxReadEventStack(c, ev2, HX_TOUCH_INFO_SZ);
-              RtlStringCbPrintfA(msg, sizeof(msg),
-                  "afterRst wBurst:  ev(%08X)=%02X %02X %02X %02X %02X %02X %02X %02X pt52=%02X %02X %02X %02X",
-                  s4,
-                  ev2[0], ev2[1], ev2[2], ev2[3], ev2[4], ev2[5], ev2[6], ev2[7],
-                  ev2[52], ev2[53], ev2[54], ev2[55]);
-              DiagLog(msg);
-
-              /* Quick chip ID check and pin reset back to normal sensing */
-              s2 = HxRegRead32(c, 0x900000D0u, id);
-              RtlStringCbPrintfA(msg, sizeof(msg),
-                  "chipId=%02X %02X %02X %02X(%08X)",
-                  id[3], id[2], id[1], id[0], s2);
-              DiagLog(msg);
+              /* 4. Check event stack with 0x11=0x00 kept low vs direct */
+              {
+                  UCHAR ev[HX_TOUCH_INFO_SZ] = { 0 };
+                  NTSTATUS st = STATUS_SUCCESS;
+                  CHAR msg[180];
+                  (VOID)HxBusWrite1(c, 0x11, 0x00);
+                  HxReadEventStackNoBurst(c, ev, HX_TOUCH_INFO_SZ, &st);
+                  RtlStringCbPrintfA(msg, sizeof(msg),
+                      "[ev11=0] st=%08X d0..7=%02X %02X %02X %02X %02X %02X %02X %02X pt52=%02X %02X %02X %02X",
+                      st, ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7],
+                      ev[52], ev[53], ev[54], ev[55]);
+                  DiagLog(msg);
+              }
           }
 
           #define FINGER_COLL \
@@ -628,8 +657,8 @@ jobs:
               }
 
               c->pollTicks++;
-              rs = HxReadEventStackNoBurst(c, d, HX_TOUCH_INFO_SZ);
-              if (c->diagCount < 6) {
+              rs = HxReadEventStack(c, d, HX_TOUCH_INFO_SZ);
+              if (c->diagCount < 4) {
                   UCHAR r13 = 0;
                   CHAR msg[240];
                   c->diagCount++;
@@ -643,15 +672,16 @@ jobs:
               }
               if (!NT_SUCCESS(rs)) goto rearm;
               if (IsAllSame00orFF(d, HX_TOUCH_INFO_SZ)) {
-                  /* Periodic heartbeat every ~125 polls (~1s) while waiting for touch */
-                  if ((c->pollTicks % 125u) == 0 && c->rawTouchLogs < 12) {
-                      UCHAR r13 = 0;
+                  /* Periodic heartbeat every ~250 polls (~2s) while waiting for touch */
+                  if ((c->pollTicks % 250u) == 0 && c->rawTouchLogs < 8) {
+                      UCHAR r13 = 0, cs[4] = { 0 };
                       CHAR msg[128];
                       c->rawTouchLogs++;
                       (VOID)HxBusRead(c, 0x13, &r13, 1);
+                      (VOID)HxRegRead32(c, 0x900000A8u, cs);
                       RtlStringCbPrintfA(msg, sizeof(msg),
-                          "hb tick=%lu r13=%02X d0=%02X pt52=%02X",
-                          c->pollTicks, r13, d[0], d[52]);
+                          "hb tick=%lu r13=%02X cs=%02X d0=%02X pt52=%02X",
+                          c->pollTicks, r13, cs[0], d[0], d[52]);
                       DiagLog(msg);
                   }
                   goto rearm;
@@ -739,7 +769,7 @@ jobs:
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
           {
               WDF_DRIVER_CONFIG cfg;
-              DiagLog("DriverEntry (dagu HX83121A v8)");
+              DiagLog("DriverEntry (dagu HX83121A v9)");
               WDF_DRIVER_CONFIG_INIT(&cfg, NtDeviceAdd);
               return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
           }
@@ -814,11 +844,11 @@ jobs:
               PDEV_CTX c = GetCtx(dev);
               NTSTATUS ist;
               CHAR msg[128];
-              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v8 enter from D%d se=%p", (int)prev - 1, c->se);
+              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v9 enter from D%d se=%p", (int)prev - 1, c->se);
               DiagLog(msg);
               if (!c->se) return STATUS_SUCCESS;
               ist = GeniInit(c);
-              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v8 GeniInit=%08X", ist);
+              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v9 GeniInit=%08X", ist);
               DiagLog(msg);
               if (NT_SUCCESS(ist)) {
                   c->inited = TRUE;
@@ -860,7 +890,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,2.0.0.7'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,2.0.0.8'
           $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Touchscreen (HX83121A)"'
           Set-Content -Path "elish-touch.inf" -Value $infContent -Encoding ASCII
 
