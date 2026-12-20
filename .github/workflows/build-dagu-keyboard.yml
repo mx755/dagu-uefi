@@ -219,6 +219,15 @@ jobs:
               d.QuadPart = -5000000LL; /* 500 ms for Nanosic 803 boot */
               KeDelayExecutionThread(KernelMode, FALSE, &d);
 
+              /* Ensure GPIO 83 (irq_pin) is input with pull-up */
+              {
+                  PUCHAR p83 = MapPhys(TLMM_NORTH + 0x1000ull * 83u, 0x1000);
+                  if (p83) {
+                      WRITE_REGISTER_ULONG((volatile ULONG *)p83, 3u);
+                      MmUnmapIoSpace(p83, 0x1000);
+                  }
+              }
+
               RtlStringCbPrintfA(msg, sizeof(msg), "pins: irq83=%lu status46=%lu",
                   ReadGpioIn(TLMM_NORTH, 83), ReadGpioIn(TLMM_SOUTH, 46));
               DiagLog(msg);
@@ -401,37 +410,34 @@ jobs:
               if (!c->se || !c->inited) return;
 
               irq = ReadGpioIn(TLMM_NORTH, 83);
-              if (irq == 0 || c->diagLogs < 2) {
-                  KeStallExecutionProcessor(300);
-                  st = GeniI2cRead(c, NANOSIC_ADDR, buf, 64);
-                  if (NT_SUCCESS(st) && buf[0] == 0x57 && buf[2] != 0 && c->diagLogs < 15) {
-                      CHAR msg[240];
-                      c->diagLogs++;
-                      RtlStringCbPrintfA(msg, sizeof(msg),
-                          "PKT#%lu irq=%lu d0..15=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
-                          c->diagLogs, irq,
-                          buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-                          buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]);
-                      DiagLog(msg);
-                  }
-                  if (NT_SUCCESS(st) && buf[0] == 0x57 && (buf[2] == 0x39 || buf[2] == 0x4A || buf[2] == 0x5B || buf[2] == 0x6C)) {
-                      ULONG off = (buf[3] == 0x00 && buf[4] != 0x00) ? 4u : 3u;
-                      if (buf[off] == 0x05) {
-                          KBD_REPORT kr;
-                          kr.rid = RID_KBD;
-                          kr.mod = buf[off + 1];
-                          kr.res = buf[off + 2];
-                          RtlCopyMemory(kr.keys, &buf[off + 3], 6);
-                          SendHidReport(c, &kr, sizeof(kr));
-                      } else if (buf[off] == 0x02) {
-                          MOUSE_REPORT mr;
-                          mr.rid = RID_MOUSE;
-                          mr.btn = buf[off + 1];
-                          mr.dx = (CHAR)buf[off + 2];
-                          mr.dy = (CHAR)buf[off + 3];
-                          mr.wheel = (CHAR)buf[off + 4];
-                          SendHidReport(c, &mr, sizeof(mr));
-                      }
+              st = GeniI2cRead(c, NANOSIC_ADDR, buf, 64);
+              if (NT_SUCCESS(st) && buf[0] == 0x57 && buf[2] != 0 && c->diagLogs < 15) {
+                  CHAR msg[240];
+                  c->diagLogs++;
+                  RtlStringCbPrintfA(msg, sizeof(msg),
+                      "PKT#%lu irq=%lu d0..15=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                      c->diagLogs, irq,
+                      buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                      buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]);
+                  DiagLog(msg);
+              }
+              if (NT_SUCCESS(st) && buf[0] == 0x57 && (buf[2] == 0x39 || buf[2] == 0x4A || buf[2] == 0x5B || buf[2] == 0x6C)) {
+                  ULONG off = (buf[3] == 0x00 && buf[4] != 0x00) ? 4u : 3u;
+                  if (buf[off] == 0x05) {
+                      KBD_REPORT kr;
+                      kr.rid = RID_KBD;
+                      kr.mod = buf[off + 1];
+                      kr.res = buf[off + 2];
+                      RtlCopyMemory(kr.keys, &buf[off + 3], 6);
+                      SendHidReport(c, &kr, sizeof(kr));
+                  } else if (buf[off] == 0x02) {
+                      MOUSE_REPORT mr;
+                      mr.rid = RID_MOUSE;
+                      mr.btn = buf[off + 1];
+                      mr.dx = (CHAR)buf[off + 2];
+                      mr.dy = (CHAR)buf[off + 3];
+                      mr.wheel = (CHAR)buf[off + 4];
+                      SendHidReport(c, &mr, sizeof(mr));
                   }
               }
               if (c->polling && c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(8));
@@ -529,7 +535,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,1.0.0.5'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,1.0.0.6'
           $infContent = $infContent -replace 'CatalogFile\s*=.*', 'CatalogFile = dagu-kb.cat'
           $infContent = $infContent -replace 'elish-touch\.sys', 'dagu-kb.sys'
           $infContent = $infContent -replace '"elish-touch"', '"dagu-kb"'
