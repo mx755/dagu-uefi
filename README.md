@@ -2,6 +2,8 @@
 
 [![Build Touch Driver](https://github.com/mx755/dagu-uefi/actions/workflows/build-dagu-touch.yml/badge.svg)](https://github.com/mx755/dagu-uefi/actions/workflows/build-dagu-touch.yml)
 
+**作者 / 适配：酷安@牙酷9527**
+
 小米平板 5 Pro 12.4（代号 `dagu`，型号 `22081281AC`，骁龙 870 / `SM8250-AC`）运行 **Windows 11 Pro ARM64 (`26300.9457`)** 的 UEFI 引导与自研 **Himax HX83121A** SPI 10 点多点触控驱动项目。
 
 ---
@@ -78,3 +80,7 @@
 - [Project-Aloha/mu_aloha_platforms](https://github.com/Project-Aloha/mu_aloha_platforms) — Kona/SM8250 UEFI 平台参考
 - [Rinko-Studio/android_kernel_xiaomi_dagu](https://github.com/Rinko-Studio/android_kernel_xiaomi_dagu) — `dagu` Himax HX83121A 协议与设备树参考
 - Linux mainline `drivers/clk/qcom/gcc-sm8250.c` 与 `drivers/spi/spi-geni-qcom.c`
+
+---
+
+> 适配与测试：**酷安@牙酷9527**
