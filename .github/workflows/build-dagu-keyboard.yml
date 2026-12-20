@@ -288,6 +288,14 @@ jobs:
               return STATUS_IO_TIMEOUT;
           }
 
+          static __forceinline UCHAR BitRev8(UCHAR x)
+          {
+              x = (UCHAR)(((x & 0xF0u) >> 4) | ((x & 0x0Fu) << 4));
+              x = (UCHAR)(((x & 0xCCu) >> 2) | ((x & 0x33u) << 2));
+              x = (UCHAR)(((x & 0xAAu) >> 1) | ((x & 0x55u) << 1));
+              return x;
+          }
+
           static NTSTATUS GeniI2cRead(PDEV_CTX c, UCHAR addr7, UCHAR *rx, ULONG len)
           {
               ULONG got = 0, st, spin = 0;
@@ -298,7 +306,7 @@ jobs:
                   ULONG wc = rd(c, SE_GENI_RX_FIFO_STATUS) & 0x01FFFFFFu, k;
                   for (k = 0; k < wc; k++) {
                       ULONG w = rd(c, SE_GENI_RX_FIFOn), b;
-                      for (b = 0; b < 4 && got < len; b++, got++) rx[got] = (UCHAR)(w >> (8 * b));
+                      for (b = 0; b < 4 && got < len; b++, got++) rx[got] = BitRev8((UCHAR)(w >> (8 * b)));
                   }
                   st = rd(c, SE_GENI_M_IRQ_STATUS);
                   if (st & M_CMD_ERR_MASK) {
@@ -520,7 +528,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,1.0.0.3'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,1.0.0.4'
           $infContent = $infContent -replace 'CatalogFile\s*=.*', 'CatalogFile = dagu-kb.cat'
           $infContent = $infContent -replace 'elish-touch\.sys', 'dagu-kb.sys'
           $infContent = $infContent -replace '"elish-touch"', '"dagu-kb"'
