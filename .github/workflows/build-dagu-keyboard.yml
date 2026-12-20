@@ -216,7 +216,7 @@ jobs:
               d.QuadPart = -200000LL; /* 20 ms */
               KeDelayExecutionThread(KernelMode, FALSE, &d);
               SetGpioOut(TLMM_WEST, 141, 1);
-              d.QuadPart = -1500000LL; /* 150 ms */
+              d.QuadPart = -5000000LL; /* 500 ms for Nanosic 803 boot */
               KeDelayExecutionThread(KernelMode, FALSE, &d);
 
               RtlStringCbPrintfA(msg, sizeof(msg), "pins: irq83=%lu status46=%lu",
@@ -258,6 +258,34 @@ jobs:
               wr(c, GENI_SER_M_CLK_CFG, (2u << 4) | 1u);
               wr(c, SE_I2C_SCL_COUNTERS, (10u << 20) | (11u << 10) | 24u);
               return STATUS_SUCCESS;
+          }
+
+          static NTSTATUS GeniI2cWrite(PDEV_CTX c, UCHAR addr7, const UCHAR *tx, ULONG len)
+          {
+              ULONG txw = 0, words = (len + 3) / 4, st, spin = 0;
+              wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
+              wr(c, SE_I2C_TX_TRANS_LEN, len);
+              wr(c, SE_GENI_M_CMD0, (I2C_WRITE_OP << 27) | ((ULONG)addr7 << 9));
+              for (;;) {
+                  while (txw < words && (rd(c, SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFu) < 15u) {
+                      ULONG w = 0, b;
+                      for (b = 0; b < 4 && txw * 4 + b < len; b++) w |= (ULONG)tx[txw * 4 + b] << (8 * b);
+                      wr(c, SE_GENI_TX_FIFOn, w); txw++;
+                  }
+                  st = rd(c, SE_GENI_M_IRQ_STATUS);
+                  if (st & M_CMD_ERR_MASK) {
+                      if (rd(c, GENI_STATUS) & 1u) { wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2); KeStallExecutionProcessor(100); }
+                      wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
+                      return STATUS_IO_DEVICE_ERROR;
+                  }
+                  if ((st & M_CMD_DONE) && txw >= words) { wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF); return STATUS_SUCCESS; }
+                  if (++spin > 100000) break;
+                  KeStallExecutionProcessor(1);
+              }
+              wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2);
+              KeStallExecutionProcessor(100);
+              wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
+              return STATUS_IO_TIMEOUT;
           }
 
           static NTSTATUS GeniI2cRead(PDEV_CTX c, UCHAR addr7, UCHAR *rx, ULONG len)
@@ -345,25 +373,59 @@ jobs:
               WdfRequestComplete(r, st);
           }
 
+          static BOOLEAN SendHidReport(PDEV_CTX c, const VOID *rep, size_t len)
+          {
+              WDFREQUEST r; NTSTATUS st;
+              if (!c->readQ) return FALSE;
+              if (!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(c->readQ, &r))) return FALSE;
+              st = CopyOut(r, rep, len);
+              WdfRequestComplete(r, st);
+              return NT_SUCCESS(st) ? TRUE : FALSE;
+          }
+
           VOID KbPoll(WDFTIMER t)
           {
               PDEV_CTX c = GetCtx(WdfTimerGetParentObject(t));
               UCHAR buf[64] = { 0 };
+              UCHAR reg = NANOSIC_ADDR;
               NTSTATUS st;
+              ULONG irq;
               if (!c->se || !c->inited) return;
 
-              st = GeniI2cRead(c, NANOSIC_ADDR, buf, 32);
-              if (c->diagLogs < 5) {
-                  CHAR msg[200];
-                  c->diagLogs++;
-                  RtlStringCbPrintfA(msg, sizeof(msg),
-                      "i2c#%lu st=%08X d0..11=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
-                      c->diagLogs, st,
-                      buf[0], buf[1], buf[2], buf[3], buf[4], buf[5],
-                      buf[6], buf[7], buf[8], buf[9], buf[10], buf[11]);
-                  DiagLog(msg);
+              irq = ReadGpioIn(TLMM_NORTH, 83);
+              if (irq == 0 || c->diagLogs < 3) {
+                  (VOID)GeniI2cWrite(c, NANOSIC_ADDR, &reg, 1);
+                  st = GeniI2cRead(c, NANOSIC_ADDR, buf, 64);
+                  if (c->diagLogs < 8) {
+                      CHAR msg[200];
+                      c->diagLogs++;
+                      RtlStringCbPrintfA(msg, sizeof(msg),
+                          "i2c#%lu irq=%lu st=%08X d0..11=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                          c->diagLogs, irq, st,
+                          buf[0], buf[1], buf[2], buf[3], buf[4], buf[5],
+                          buf[6], buf[7], buf[8], buf[9], buf[10], buf[11]);
+                      DiagLog(msg);
+                  }
+                  if (NT_SUCCESS(st) && buf[0] == 0x57 && (buf[2] == 0x39 || buf[2] == 0x4A || buf[2] == 0x5B || buf[2] == 0x6C)) {
+                      if (buf[3] == 0x05) {
+                          KBD_REPORT kr;
+                          kr.rid = RID_KBD;
+                          kr.mod = buf[4];
+                          kr.res = buf[5];
+                          RtlCopyMemory(kr.keys, &buf[6], 6);
+                          SendHidReport(c, &kr, sizeof(kr));
+                      } else if (buf[3] == 0x02) {
+                          MOUSE_REPORT mr;
+                          mr.rid = RID_MOUSE;
+                          mr.btn = buf[4];
+                          mr.dx = (CHAR)buf[5];
+                          mr.dy = (CHAR)buf[6];
+                          mr.wheel = (CHAR)buf[7];
+                          SendHidReport(c, &mr, sizeof(mr));
+                      }
+                  }
               }
-              if (c->polling && c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(16));
+              if (c->polling && c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(8));
           }
 
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
@@ -458,7 +520,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,1.0.0.2'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,1.0.0.3'
           $infContent = $infContent -replace 'CatalogFile\s*=.*', 'CatalogFile = dagu-kb.cat'
           $infContent = $infContent -replace 'elish-touch\.sys', 'dagu-kb.sys'
           $infContent = $infContent -replace '"elish-touch"', '"dagu-kb"'
