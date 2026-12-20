@@ -21,12 +21,12 @@ jobs:
         with:
           vs-version: '[17.0,18.0)'
 
-      - name: Write Himax HX83121A SPI KMDF HID Touch Driver (dagu v11)
+      - name: Write Himax HX83121A SPI KMDF HID Touch Driver (dagu v12)
         shell: pwsh
         run: |
           $code = @'
           /*
-           * dagu-touch.c - Xiaomi Pad 5 Pro 12.4 (dagu) Himax HX83121A SPI HID Multi-Touch Driver (v11)
+           * dagu-touch.c - Xiaomi Pad 5 Pro 12.4 (dagu) Himax HX83121A SPI HID Multi-Touch Driver (v12)
            * Bus: QUP0 SE4 GENI SPI (0x00990000, ACPI\QCOM250F), SPI_MODE_3 (CPOL=BIT(2)=4, CPHA=BIT(0)=1)
            * Clocks: GCC 0x00152008 bits 6,7,8,9,14 (m_ahb, s_ahb, core, core_2x, s4_clk), CBCR 0x001174CC
            * Panel: L81A 1600x2560, 10-point multi-touch, on-chip flash (TOUCH_VER B9)
@@ -147,6 +147,7 @@ jobs:
               ULONG diagCount;
               ULONG emptyWhileDown;
               ULONG evLogs;
+              BOOLEAN wasDown;
               BOOLEAN touchLogged;
               BOOLEAN upLogged;
           } DEV_CTX, *PDEV_CTX;
@@ -636,14 +637,15 @@ jobs:
                   WdfRequestComplete(r, st);
                   ok = NT_SUCCESS(st) ? TRUE : FALSE;
               }
-              if (c->evLogs < 20) {
+              if (rep->count > 0 && rep->c[0].tip == 1 && !c->wasDown && c->evLogs < 15) {
                   CHAR msg[128];
                   c->evLogs++;
                   RtlStringCbPrintfA(msg, sizeof(msg),
-                      "EV#%lu tip=%u cnt=%u x=%u y=%u q=%u",
-                      c->evLogs, rep->c[0].tip, rep->count, rep->c[0].x, rep->c[0].y, ok ? 1u : 0u);
+                      "TAP#%lu x=%u y=%u (q=%u)",
+                      c->evLogs, rep->c[0].x, rep->c[0].y, ok ? 1u : 0u);
                   DiagLog(msg);
               }
+              c->wasDown = (rep->count > 0 && rep->c[0].tip == 1) ? TRUE : FALSE;
               return ok;
           }
 
@@ -787,7 +789,7 @@ jobs:
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
           {
               WDF_DRIVER_CONFIG cfg;
-              DiagLog("DriverEntry (dagu HX83121A v11)");
+              DiagLog("DriverEntry (dagu HX83121A v12)");
               WDF_DRIVER_CONFIG_INIT(&cfg, NtDeviceAdd);
               return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
           }
@@ -862,11 +864,11 @@ jobs:
               PDEV_CTX c = GetCtx(dev);
               NTSTATUS ist;
               CHAR msg[128];
-              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v11 enter from D%d se=%p", (int)prev - 1, c->se);
+              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v12 enter from D%d se=%p", (int)prev - 1, c->se);
               DiagLog(msg);
               if (!c->se) return STATUS_SUCCESS;
               ist = GeniInit(c);
-              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v11 GeniInit=%08X", ist);
+              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v12 GeniInit=%08X", ist);
               DiagLog(msg);
               if (NT_SUCCESS(ist)) {
                   c->inited = TRUE;
@@ -908,7 +910,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,2.0.0.10'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,2.0.0.11'
           $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Touchscreen (HX83121A)"'
           Set-Content -Path "elish-touch.inf" -Value $infContent -Encoding ASCII
 
