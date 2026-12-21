@@ -8,6 +8,19 @@
 
 ---
 
+## 📥 快速下载 & 教程入口
+
+- **📖 完整刷机教程**：[GUIDE.md](https://github.com/mx755/dagu-uefi/blob/main/GUIDE.md)
+- **📦 全部文件打包下载 (`Release v1.0.0`)**：[Releases / v1.0.0](https://github.com/mx755/dagu-uefi/releases/tag/v1.0.0)
+  - [boot-dagu-silicium.img](https://github.com/mx755/dagu-uefi/releases/download/v1.0.0/boot-dagu-silicium.img)（UEFI 引导镜像，2.31 MB）
+  - [dagu-touch-v13.zip](https://github.com/mx755/dagu-uefi/releases/download/v1.0.0/dagu-touch-v13.zip)（Himax HX83121A 触控驱动 v13，16.4 KB）
+  - [parted](https://github.com/mx755/dagu-uefi/releases/download/v1.0.0/parted)（静态 ARM64 分区工具，976 KB）
+  - [twrp-ums.sh](https://github.com/mx755/dagu-uefi/releases/download/v1.0.0/twrp-ums.sh)（TWRP UMS 挂载脚本）
+  - [Win11.cmd](https://github.com/mx755/dagu-uefi/releases/download/v1.0.0/Win11.cmd)（Fastboot 一键启动脚本）
+- **🔧 SM8250 基础驱动包**：[lgs3137/windows_oem_xiaomi_elish](https://github.com/lgs3137/windows_oem_xiaomi_elish)
+
+---
+
 ## ✨ 已验证功能状态
 
 | 模块 | 状态 | 说明 |
