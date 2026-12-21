@@ -9,7 +9,7 @@
 ## 一、准备工作
 
 ### 1. 硬件与电脑端工具
-- **已解锁 Bootloader** 的小米平板 5 Pro 12.4（建议预留至少 60GB~120GB 可用空间给 Windows）。
+- **已解锁 Bootloader 并且已刷入 TWRP** 的小米平板 5 Pro 12.4（建议预留至少 60GB~120GB 可用空间给 Windows；如未刷入 TWRP，也可在 Fastboot 下用 `fastboot boot twrp_dagu.img` 临时启动）。
 - **USB-A 转 USB-C 数据线**（实测部分 C-to-C 线在 Fastboot 模式下可能无法被电脑识别，推荐使用 A-to-C 线）。
 - 电脑端准备：
   - **Android Platform-Tools**（`adb.exe`、`fastboot.exe`）：[官方下载](https://developer.android.com/tools/releases/platform-tools)
