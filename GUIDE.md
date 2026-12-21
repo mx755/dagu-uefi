@@ -12,13 +12,12 @@
 - **已解锁 Bootloader** 的小米平板 5 Pro 12.4（建议预留至少 60GB~120GB 可用空间给 Windows）。
 - **USB-A 转 USB-C 数据线**（实测部分 C-to-C 线在 Fastboot 模式下可能无法被电脑识别，推荐使用 A-to-C 线）。
 - 电脑端准备：
-  - [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools)（`adb.exe`、`fastboot.exe`）
-  - 适用于 `dagu` 的 **TWRP 镜像**（`twrp_dagu.img`，仅用于临时引导挂载分区）
-  - **静态 ARM64 `parted`**（用于无损调整 UFS 分区）
-  - **UEFI 引导镜像**：`boot-dagu-silicium.img`（基于 Mu-Silicium SM8250-AC UEFI 与 `dagu` 原厂 DTB 打包）
-  - **Windows 11 ARM64 镜像**：官方 26H2 (`26300.9457`) ARM64 ISO
-  - **SM8250 驱动包**：[lgs3137/windows_oem_xiaomi_elish](https://github.com/lgs3137/windows_oem_xiaomi_elish)（提供 PEP、Wi-Fi、蓝牙、音频、电池、背光等基础驱动）
-  - **触控驱动**：本仓库 Actions 构建产物 `dagu-touch-hx83121a-arm64.zip`（**v13, `2.0.0.12`**，适配 `dagu` 的 Himax HX83121A）
+  - **Android Platform-Tools**（`adb.exe`、`fastboot.exe`）：[官方下载](https://developer.android.com/tools/releases/platform-tools)
+  - **Windows 11 ARM64 镜像**：官方 26H2 (`26300.9457`) ARM64 ISO（可通过 [UUP dump](https://uupdump.net/) 或微软官方渠道获取）
+  - **SM8250 基础驱动包**：[lgs3137/windows_oem_xiaomi_elish](https://github.com/lgs3137/windows_oem_xiaomi_elish)（提供 PEP、Wi-Fi、蓝牙、音频、电池、背光等驱动）
+  - **触控驱动 (`dagu-touch-hx83121a-arm64.zip`, v13)**：[GitHub Actions 下载](https://github.com/mx755/dagu-uefi/actions/workflows/build-dagu-touch.yml)（点开最新绿色构建，在底部 `Artifacts` 下载）
+  - **磁吸键盘驱动（Nanosic 803 测试版）**：[GitHub Actions 下载](https://github.com/mx755/dagu-uefi/actions/workflows/build-dagu-keyboard.yml)
+  - **UEFI 引导镜像 (`boot-dagu-silicium.img`) / `dagu` TWRP (`twrp_dagu.img`) / 静态 `parted`**：可在本仓库 [Releases](https://github.com/mx755/dagu-uefi/releases) 上传分发（UEFI 基于 [Project-Aloha/mu_aloha_platforms](https://github.com/Project-Aloha/mu_aloha_platforms) 与 `elish` Mu-Silicium + `dagu` 原厂 DTB 打包；内核参考 [Rinko-Studio/android_kernel_xiaomi_dagu](https://github.com/Rinko-Studio/android_kernel_xiaomi_dagu)）
 
 ---
 
