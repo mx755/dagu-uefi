@@ -25,6 +25,11 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/lgs3137/kShimC4elish.git kshim
           git -C kshim log -1 --oneline
+          if [ ! -d kshim/vendor/kshim/tools ]; then
+            git clone --depth=1 https://github.com/tc1911/kShimC4sheng.git ksheng
+            cp -r ksheng/vendor/kshim/tools kshim/vendor/kshim/tools
+            rm -rf ksheng
+          fi
 
       - name: Patch kShimC4elish for Xiaomi Pad 5 Pro 12.4 (dagu)
         shell: python
