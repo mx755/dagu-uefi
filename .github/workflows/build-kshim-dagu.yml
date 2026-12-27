@@ -1,0 +1,119 @@
+name: Build kShimC4dagu Boot Menu Runtime
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-kshim-dagu.yml"
+
+jobs:
+  build-kshim-dagu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build git curl \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            python3 python3-venv python3-pip device-tree-compiler
+          python3 -m venv "$PWD/venv"
+          "$PWD/venv/bin/pip" install --upgrade pip kconfiglib
+
+      - name: Clone kShimC4elish
+        run: |
+          git clone --depth=1 https://github.com/lgs3137/kShimC4elish.git kshim
+          git -C kshim log -1 --oneline
+
+      - name: Patch kShimC4elish for Xiaomi Pad 5 Pro 12.4 (dagu)
+        shell: python3
+        run: |
+          from pathlib import Path
+
+          # 1. device_info.c: recognize xiaomi,dagu / model containing "dagu"
+          di = Path("kshim/vendor/kshim/src/dt/device_info.c")
+          t = di.read_text(encoding="utf-8")
+          old_di = '        elish = list_contains(compatible, compat_len, "xiaomi,elish") ||\n                (soc8250 && model_contains(model, "elish"));'
+          new_di = (
+              '        elish = list_contains(compatible, compat_len, "xiaomi,elish") ||\n'
+              '                list_contains(compatible, compat_len, "xiaomi,dagu") ||\n'
+              '                (soc8250 && (model_contains(model, "elish") || model_contains(model, "dagu")));'
+          )
+          assert old_di in t, "device_info.c elish pattern not found"
+          di.write_text(t.replace(old_di, new_di, 1), encoding="utf-8")
+
+          # 2. qcom_reboot.c: recognize xiaomi,dagu alongside xiaomi,elish (both SM8250 PM8150)
+          qr = Path("kshim/vendor/kshim/src/drivers/qcom_reboot.c")
+          t = qr.read_text(encoding="utf-8")
+          count = t.count('"xiaomi,elish"')
+          assert count >= 2, f"Expected >=2 xiaomi,elish in qcom_reboot.c, got {count}"
+          t = t.replace(
+              'fdt_node_check_compatible(fdt, 0, "xiaomi,elish"))',
+              'fdt_node_check_compatible(fdt, 0, "xiaomi,elish") &&\n        fdt_node_check_compatible(fdt, 0, "xiaomi,dagu"))',
+          )
+          t = t.replace(
+              '!fdt_node_check_compatible(fdt, 0, "xiaomi,elish")) {',
+              '!fdt_node_check_compatible(fdt, 0, "xiaomi,elish") ||\n               !fdt_node_check_compatible(fdt, 0, "xiaomi,dagu")) {',
+          )
+          assert "xiaomi,dagu" in t, "qcom_reboot.c patch failed"
+          qr.write_text(t, encoding="utf-8")
+
+          # 3. menu_atlas.h: ASCII-safe dagu branding (no new CJK glyphs needed)
+          ma = Path("kshim/vendor/kshim/src/ui/menu_atlas.h")
+          t = ma.read_text(encoding="utf-8")
+          assert "Xiaomi Pad 5 Pro \\u00b7 elish \\u00b7 v" in t, "menu_atlas title not found"
+          assert '"elish \\u00b7 SM8250"' in t, "menu_atlas chip label not found"
+          t = t.replace("Xiaomi Pad 5 Pro \\u00b7 elish \\u00b7 v", "Xiaomi Pad 5 Pro 12.4 \\u00b7 dagu \\u00b7 v", 1)
+          t = t.replace('"elish \\u00b7 SM8250"', '"dagu \\u00b7 SM8250"', 1)
+          ma.write_text(t, encoding="utf-8")
+
+          # 4. fetch_deps.sh: fetch directly from GitHub on Actions runner
+          fd = Path("kshim/scripts/fetch_deps.sh")
+          t = fd.read_text(encoding="utf-8")
+          t = t.replace(
+              'MIRRORS=("${GHPROXY:-}" https://ghproxy.net https://gh-proxy.com https://ghfast.top "")',
+              'MIRRORS=("")',
+          )
+          t = t.replace(
+              'base="${GHPROXY:-https://ghproxy.net}"',
+              'base=""',
+          )
+          t = t.replace(
+              '"$base/https://github.com/$repo"',
+              '"${base:+$base/}https://github.com/$repo"',
+          )
+          fd.write_text(t, encoding="utf-8")
+
+          # 5. Confirm key config values
+          cfg = Path("kshim/config/elish_defconfig").read_text(encoding="utf-8")
+          for k in ["CONFIG_KSHIM_UI_ROTATION_CCW", "CONFIG_KSHIM_MENU_HIDE_LINUX", "CONFIG_KSHIM_BOOT_LAST", "CONFIG_KSHIM_SPLASH_FALLBACK_STRIDE"]:
+              assert k in cfg, f"Missing {k}"
+          print("All dagu patches applied cleanly!")
+
+      - name: Fetch pinned dependencies
+        working-directory: kshim
+        run: bash scripts/fetch_deps.sh
+
+      - name: Build 4 MiB kShimC runtime for dagu
+        working-directory: kshim
+        run: |
+          export PATH="$GITHUB_WORKSPACE/venv/bin:$PATH"
+          bash scripts/build_runtime.sh config/elish_defconfig out/runtime
+          ls -lh out/runtime.bin
+          test "$(stat -c %s out/runtime.bin)" -eq 4194304
+
+      - name: Package runtime + packer tools
+        run: |
+          mkdir -p dist
+          cp kshim/out/runtime.bin dist/runtime-dagu.bin
+          tar -czf dist/kshim-dagu-packer.tar.gz -C kshim packer config scripts prebuilt/windows
+          sha256sum dist/runtime-dagu.bin dist/kshim-dagu-packer.tar.gz > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload kShimC4dagu artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kShimC4dagu-runtime
+          path: dist/
+          retention-days: 30
