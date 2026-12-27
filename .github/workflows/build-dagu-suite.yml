@@ -389,6 +389,11 @@ jobs:
           $infText = (Get-Content "$srcDir\elishrgpu.inf" -Raw) -replace 'DriverVer\s*=.*', "DriverVer   = $utcDate,0.4.0.1"
           Set-Content -Path "$pkg\elishrgpu.inf" -Value $infText -Encoding ASCII
 
+          $fwSrc = (Resolve-Path "repo\Platform\Drivers\16_elish-rgpu").Path
+          foreach ($fw in @('a650_gmu.bin', 'a650_sqe.fw', 'a650_zap.elf')) {
+            Copy-Item "$fwSrc\$fw" "$pkg\$fw" -Force
+          }
+
           & "$($kit.FullName)\x86\inf2cat.exe" /driver:"$pkg" /os:10_GE_ARM64 /uselocaltime
           if ($LASTEXITCODE -ne 0) { throw "inf2cat rgpu failed!" }
 
