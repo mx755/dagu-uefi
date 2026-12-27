@@ -21,21 +21,23 @@ jobs:
         with:
           vs-version: '[17.0,18.0)'
 
-      - name: Write Nanosic 803 I2C KMDF HID Keyboard Driver (dagu v9)
+      - name: Write Nanosic 803 I2C KMDF HID Keyboard Driver (dagu v10)
         shell: pwsh
         run: |
           $code = @'
           /*
-           * dagu-keyboard.c - Xiaomi Pad 5 Pro 12.4 (dagu) Nanosic 803 I2C HID Keyboard/Mouse/Consumer Driver (v9)
+           * dagu-keyboard.c - Xiaomi Pad 5 Pro 12.4 (dagu) Nanosic 803 I2C HID Keyboard/Mouse/Consumer Driver (v10)
            * Author: CoolApk @牙酷9527 (https://github.com/mx755/dagu-uefi)
            * Bus: QUP0 SE2 GENI I2C (0x00988000), Slave: 0x4C, Root-enumerated ROOT\DAGU_KB
-           * v9 fix (exact dagu-s-oss Nanosic_i2c_read() wire protocol):
-           *   - v8 diag proved bare READ-64 returned stuck 05 00 00 1A (w) and 05 00 00 14 (q) with seq=00..17
-           *     and NEVER popped key-up (05 00 00 00).
-           *   - Official dagu-s-oss nano_i2c.c / nano_macro.h ALWAYS performs:
-           *       msg[0]: WRITE 1 byte [0x4C] with STOP_STRETCH
-           *       msg[1]: repeated-START READ 68 bytes (I2C_DATA_LENGTH_READ) + STOP
-           *   - Also logs full d0..23 + tail64..67 + I2C err codes for exact on-wire verification.
+           * v10 probe & fix:
+           *   - v9 got I2C msg0 ERR st=0x00000409 (M_CMD_DONE | M_CMD_FAILURE | M_GP_IRQ_1_NACK)
+           *   - Probes 5 wire modes (logging SE_GENI_M_GP_LENGTH 0x910 to distinguish ADDR_NACK vs DATA_NACK):
+           *       0: WRITE [0x4C] STOP_STRETCH + READ 68 @ 400kHz
+           *       1: WRITE [0x4C] normal STOP  + READ 68 @ 400kHz
+           *       2: WRITE [0x4C] STOP_STRETCH + READ 68 @ 100kHz
+           *       3: bare READ 68 @ 400kHz
+           *       4: bare READ 64 @ 400kHz
+           *   - Logs full d0..23 + tail64..67 + status46 + raw/error frames for exact on-wire truth.
            */
           #include <ntddk.h>
           #include <wdf.h>
@@ -89,6 +91,7 @@ jobs:
           #define SE_GENI_TX_WATERMARK_REG     0x80C
           #define SE_GENI_RX_WATERMARK_REG     0x810
           #define SE_GENI_RX_RFR_WATERMARK_REG 0x814
+          #define SE_GENI_M_GP_LENGTH          0x910
           #define SE_GSI_EVENT_EN              0xE18
           #define SE_IRQ_EN                    0xE1C
           #define SE_DMA_GENERAL_CFG           0xE30
@@ -107,7 +110,7 @@ jobs:
           #define RID_CONSUMER                 3
 
           #define REP_RING_SIZE                32u
-          #define MAX_KEY_LOGS                 48u
+          #define MAX_KEY_LOGS                 64u
           #define MAX_VENDOR_LOGS              4u
 
           #pragma pack(push, 1)
@@ -150,6 +153,8 @@ jobs:
               ULONG keyLogs;
               ULONG errLogs;
               ULONG rawLogs;
+              ULONG readMode;
+              BOOLEAN modeProbed;
               ULONG errStreak;
           } DEV_CTX, *PDEV_CTX;
           WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
@@ -342,48 +347,53 @@ jobs:
               return STATUS_SUCCESS;
           }
 
-          static NTSTATUS GeniI2cRead68(PDEV_CTX c, UCHAR addr7, UCHAR *rx, ULONG len)
+          static VOID SetI2cClk(PDEV_CTX c, BOOLEAN slow100k)
           {
-              ULONG got = 0, st, spin = 0;
-              CHAR msg[128];
+              /* 19.2MHz / (div * 24): div=2 -> 400kHz, div=8 -> 100kHz */
+              ULONG div = slow100k ? 8u : 2u;
+              wr(c, GENI_CLK_SEL, 0);
+              wr(c, GENI_SER_M_CLK_CFG, (div << 4) | 1u);
+              wr(c, SE_I2C_SCL_COUNTERS, (10u << 20) | (11u << 10) | 24u);
+          }
 
-              /* msg[0]: WRITE 1 byte [addr7] (0x4C) with STOP_STRETCH (no STOP -> repeated START) */
+          static NTSTATUS GeniWriteOne(PDEV_CTX c, UCHAR addr7, UCHAR val, BOOLEAN stretch, PULONG outSt, PULONG outGp)
+          {
+              ULONG st = 0, gp = 0, spin = 0;
               wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
               wr(c, SE_I2C_TX_TRANS_LEN, 1u);
-              wr(c, SE_GENI_M_CMD0, (I2C_WRITE_OP << 27) | ((ULONG)addr7 << 9) | I2C_STOP_STRETCH);
-              wr(c, SE_GENI_TX_FIFOn, (ULONG)addr7);
+              wr(c, SE_GENI_M_CMD0, (I2C_WRITE_OP << 27) | ((ULONG)addr7 << 9) | (stretch ? I2C_STOP_STRETCH : 0u));
+              wr(c, SE_GENI_TX_FIFOn, (ULONG)val);
               for (;;) {
                   st = rd(c, SE_GENI_M_IRQ_STATUS);
                   if (st & M_CMD_ERR_MASK) {
-                      if (c->errLogs < 6) {
-                          c->errLogs++;
-                          RtlStringCbPrintfA(msg, sizeof(msg), "I2C msg0 ERR st=%08X gst=%08X", st, rd(c, GENI_STATUS));
-                          DiagLog(msg);
-                      }
+                      gp = rd(c, SE_GENI_M_GP_LENGTH);
+                      if (outSt) *outSt = st;
+                      if (outGp) *outGp = gp;
                       if (rd(c, GENI_STATUS) & 1u) { wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2); KeStallExecutionProcessor(50); }
                       wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
                       return STATUS_IO_DEVICE_ERROR;
                   }
                   if (st & M_CMD_DONE) {
+                      if (outSt) *outSt = st;
+                      if (outGp) *outGp = rd(c, SE_GENI_M_GP_LENGTH);
                       wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
-                      break;
+                      return STATUS_SUCCESS;
                   }
-                  if (++spin > 5000) {
-                      if (c->errLogs < 6) {
-                          c->errLogs++;
-                          RtlStringCbPrintfA(msg, sizeof(msg), "I2C msg0 TMO st=%08X gst=%08X", st, rd(c, GENI_STATUS));
-                          DiagLog(msg);
-                      }
-                      wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2);
-                      KeStallExecutionProcessor(50);
-                      wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
-                      return STATUS_IO_TIMEOUT;
-                  }
+                  if (++spin > 5000) break;
                   KeStallExecutionProcessor(1);
               }
+              if (outSt) *outSt = rd(c, SE_GENI_M_IRQ_STATUS);
+              if (outGp) *outGp = rd(c, SE_GENI_M_GP_LENGTH);
+              wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2);
+              KeStallExecutionProcessor(50);
+              wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
+              return STATUS_IO_TIMEOUT;
+          }
 
-              /* msg[1]: repeated-START READ len (68) bytes + NACK + STOP */
-              spin = 0;
+          static NTSTATUS GeniReadOnly(PDEV_CTX c, UCHAR addr7, UCHAR *rx, ULONG len, PULONG outSt, PULONG outGot)
+          {
+              ULONG got = 0, st = 0, spin = 0;
+              wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
               wr(c, SE_I2C_RX_TRANS_LEN, len);
               wr(c, SE_GENI_M_CMD0, (I2C_READ_OP << 27) | ((ULONG)addr7 << 9));
               for (;;) {
@@ -394,28 +404,67 @@ jobs:
                   }
                   st = rd(c, SE_GENI_M_IRQ_STATUS);
                   if (st & M_CMD_ERR_MASK) {
-                      if (c->errLogs < 6) {
-                          c->errLogs++;
-                          RtlStringCbPrintfA(msg, sizeof(msg), "I2C msg1 ERR st=%08X got=%lu", st, got);
-                          DiagLog(msg);
-                      }
+                      if (outSt) *outSt = st;
+                      if (outGot) *outGot = got;
                       if (rd(c, GENI_STATUS) & 1u) { wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2); KeStallExecutionProcessor(50); }
                       wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
                       return STATUS_IO_DEVICE_ERROR;
                   }
-                  if ((st & M_CMD_DONE) && got >= len) { wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF); return STATUS_SUCCESS; }
+                  if ((st & M_CMD_DONE) && got >= len) {
+                      if (outSt) *outSt = st;
+                      if (outGot) *outGot = got;
+                      wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
+                      return STATUS_SUCCESS;
+                  }
                   if (++spin > 5000) break;
                   KeStallExecutionProcessor(1);
               }
-              if (c->errLogs < 6) {
-                  c->errLogs++;
-                  RtlStringCbPrintfA(msg, sizeof(msg), "I2C msg1 TMO st=%08X got=%lu", rd(c, SE_GENI_M_IRQ_STATUS), got);
-                  DiagLog(msg);
-              }
+              if (outSt) *outSt = rd(c, SE_GENI_M_IRQ_STATUS);
+              if (outGot) *outGot = got;
               wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2);
               KeStallExecutionProcessor(50);
               wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
               return STATUS_IO_TIMEOUT;
+          }
+
+          static NTSTATUS ExecReadMode(PDEV_CTX c, ULONG mode, UCHAR *rx, PULONG outLen, PULONG outSt, PULONG outGp)
+          {
+              ULONG len = (mode == 4u) ? 64u : NANO_READ_LEN;
+              NTSTATUS st = STATUS_SUCCESS;
+              if (outLen) *outLen = len;
+              if (outSt) *outSt = 0;
+              if (outGp) *outGp = 0;
+              RtlZeroMemory(rx, NANO_READ_LEN);
+              SetI2cClk(c, (mode == 2u) ? TRUE : FALSE);
+              if (mode <= 2u) {
+                  BOOLEAN stretch = (mode != 1u);
+                  st = GeniWriteOne(c, NANOSIC_ADDR, NANOSIC_ADDR, stretch, outSt, outGp);
+                  if (!NT_SUCCESS(st)) return st;
+              }
+              st = GeniReadOnly(c, NANOSIC_ADDR, rx, len, outSt, outGp);
+              return st;
+          }
+
+          static VOID ProbeReadMode(PDEV_CTX c, UCHAR *rx)
+          {
+              ULONG m, st0 = 0, gp0 = 0, len = 0;
+              NTSTATUS st;
+              CHAR msg[220];
+              for (m = 0; m < 5u; m++) {
+                  st = ExecReadMode(c, m, rx, &len, &st0, &gp0);
+                  RtlStringCbPrintfA(msg, sizeof(msg),
+                      "PROBE mode=%lu len=%lu nt=%08X st=%08X gp=%lu d0..7=%02X %02X %02X %02X %02X %02X %02X %02X",
+                      m, len, (ULONG)st, st0, gp0,
+                      rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7]);
+                  DiagLog(msg);
+                  if (NT_SUCCESS(st)) {
+                      c->readMode = m;
+                      c->modeProbed = TRUE;
+                      SetI2cClk(c, (m == 2u) ? TRUE : FALSE);
+                      return;
+                  }
+              }
+              SetI2cClk(c, FALSE);
           }
 
           static const UCHAR g_ReportDesc[] = {
@@ -523,7 +572,7 @@ jobs:
               case IOCTL_HID_GET_DEVICE_DESCRIPTOR: st = CopyOut(r, &g_HidDesc, sizeof(g_HidDesc)); break;
               case IOCTL_HID_GET_REPORT_DESCRIPTOR: st = CopyOut(r, g_ReportDesc, sizeof(g_ReportDesc)); break;
               case IOCTL_HID_GET_DEVICE_ATTRIBUTES: {
-                  HID_DEVICE_ATTRIBUTES a = { sizeof(a), 0x15D9, 0x00A3, 0x0003 };
+                  HID_DEVICE_ATTRIBUTES a = { sizeof(a), 0x15D9, 0x00A3, 0x0004 };
                   st = CopyOut(r, &a, sizeof(a)); break; }
               case IOCTL_HID_READ_REPORT: {
                   REP_SLOT slot;
@@ -698,6 +747,21 @@ jobs:
                   c->lastReadMs = NowMs();
               }
 
+              if (!c->modeProbed) {
+                  ProbeReadMode(c, buf);
+                  if (!c->modeProbed) {
+                      c->errStreak++;
+                      delayMs = 500u;
+                      goto rearm;
+                  }
+                  if (buf[0] == 0x57 && buf[2] != 0) {
+                      ParseNanosicFrame(c, buf, (c->readMode == 4u) ? 64u : NANO_READ_LEN, ReadIrq83(c), FALSE);
+                  }
+                  c->lastReadMs = NowMs();
+                  delayMs = 2u;
+                  goto rearm;
+              }
+
               nowMs = NowMs();
               irq = ReadIrq83(c);
 
@@ -712,13 +776,13 @@ jobs:
 
               if (doRead) {
                   do {
-                      RtlZeroMemory(buf, sizeof(buf));
-                      st = GeniI2cRead68(c, NANOSIC_ADDR, buf, sizeof(buf));
+                      ULONG rlen = 0, st0 = 0, gp0 = 0;
+                      st = ExecReadMode(c, c->readMode, buf, &rlen, &st0, &gp0);
                       c->lastReadMs = NowMs();
                       if (NT_SUCCESS(st)) {
                           c->errStreak = 0;
                           if (buf[0] == 0x57 && buf[2] != 0) {
-                              ParseNanosicFrame(c, buf, sizeof(buf), irq, forced);
+                              ParseNanosicFrame(c, buf, rlen, irq, forced);
                           } else if (c->rawLogs < 8) {
                               CHAR msg[200];
                               c->rawLogs++;
@@ -732,12 +796,18 @@ jobs:
                           forced = FALSE;
                           irq = ReadIrq83(c);
                       } else {
+                          if (c->errLogs < 6) {
+                              CHAR msg[128];
+                              c->errLogs++;
+                              RtlStringCbPrintfA(msg, sizeof(msg), "ERR m=%lu nt=%08X st=%08X gp=%lu", c->readMode, (ULONG)st, st0, gp0);
+                              DiagLog(msg);
+                          }
                           if (c->errStreak < 100) c->errStreak++;
                           c->lastErrMs = NowMs();
                           break;
                       }
                   } while (irq == 0 && reads < 4u && c->polling);
-                  delayMs = (irq == 0 && c->errStreak == 0) ? 2u : 2u;
+                  delayMs = 2u;
               } else {
                   delayMs = (c->errStreak >= 20) ? 50u : 2u;
               }
@@ -749,7 +819,7 @@ jobs:
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
           {
               WDF_DRIVER_CONFIG cfg;
-              DiagLog("DriverEntry (dagu Nanosic 803 v9 - WRITE 0x4C + READ 68)");
+              DiagLog("DriverEntry (dagu Nanosic 803 v10 - 5-mode probe + GP_LENGTH)");
               WDF_DRIVER_CONFIG_INIT(&cfg, KbDeviceAdd);
               return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
           }
@@ -827,6 +897,8 @@ jobs:
               c->keyLogs = 0;
               c->errLogs = 0;
               c->rawLogs = 0;
+              c->readMode = 0;
+              c->modeProbed = FALSE;
               c->polling = TRUE;
               if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(2500));
               return STATUS_SUCCESS;
@@ -863,13 +935,13 @@ jobs:
 
           $utcDate = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy")
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', "DriverVer   = $utcDate,1.0.1.9"
+          $infContent = $infContent -replace 'DriverVer\s*=.*', "DriverVer   = $utcDate,1.0.1.10"
           $infContent = $infContent -replace 'CatalogFile\s*=.*', 'CatalogFile = dagu-kb.cat'
           $infContent = $infContent -replace 'elish-touch\.sys', 'dagu-kb.sys'
           $infContent = $infContent -replace '"elish-touch"', '"dagu-kb"'
           $infContent = $infContent -replace '\belish-touch\b', 'dagu-kb'
           $infContent = $infContent -replace 'ACPI\\QCOM250F', 'ROOT\DAGU_KB'
-          $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Magnetic Keyboard (Nanosic 803 v9)"'
+          $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Magnetic Keyboard (Nanosic 803 v10)"'
           Set-Content -Path "dagu-keyboard.inf" -Value $infContent -Encoding ASCII
 
           $outDir = (Resolve-Path ".").Path + "\pkg"
