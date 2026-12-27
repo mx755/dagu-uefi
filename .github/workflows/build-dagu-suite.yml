@@ -20,9 +20,8 @@ jobs:
           vs-version: '[17.0,18.0)'
 
       - name: Patch elish-audio for dagu 4-speaker CS35L41 (DTS verified)
-        shell: pwsh
+        shell: python
         run: |
-          python - << 'PY'
           from pathlib import Path
           import re
 
@@ -69,7 +68,6 @@ jobs:
           )
           inf.write_text(itxt, encoding="utf-8")
           print("PATCH_AUDIO_OK")
-          PY
 
       - name: Compile and Test-Sign dagu-audio ARM64
         shell: pwsh
@@ -130,9 +128,8 @@ jobs:
           vs-version: '[17.0,18.0)'
 
       - name: Patch elishbl for dagu safe brightness (no forced backlight kill on lock key)
-        shell: pwsh
+        shell: python
         run: |
-          python - << 'PY'
           from pathlib import Path
           import re
 
@@ -204,7 +201,6 @@ jobs:
           )
           inf.write_text(itxt, encoding="utf-8")
           print("PATCH_BL_OK")
-          PY
 
       - name: Compile and Test-Sign dagu-bl ARM64
         shell: pwsh
@@ -265,9 +261,8 @@ jobs:
           vs-version: '[17.0,18.0)'
 
       - name: Patch elish-rgpu for dagu (branding + read-only L81A DPU probe)
-        shell: pwsh
+        shell: python
         run: |
-          python - << 'PY'
           from pathlib import Path
           import re
 
@@ -331,7 +326,6 @@ jobs:
           itxt = itxt.replace("$ARCH$", "arm64")
           inf.write_text(itxt, encoding="utf-8")
           print("PATCH_RGPU_OK")
-          PY
 
       - name: Compile and Test-Sign dagu-rgpu ARM64
         shell: pwsh
