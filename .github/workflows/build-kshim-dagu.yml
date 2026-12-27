@@ -27,7 +27,7 @@ jobs:
           git -C kshim log -1 --oneline
 
       - name: Patch kShimC4elish for Xiaomi Pad 5 Pro 12.4 (dagu)
-        shell: python3
+        shell: python
         run: |
           from pathlib import Path
 
