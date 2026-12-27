@@ -1,0 +1,867 @@
+name: Build dagu Dual-KTZ8866 TLMM-I2C Backlight v4
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-dagu-bl-v4.yml"
+
+jobs:
+  build-dagu-bl-v4:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Clone elish driver sources
+        run: git clone --depth=1 https://github.com/lgs3137/windows_oem_xiaomi_elish.git repo
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: '[17.0,18.0)'
+
+      - name: Write dual-KTZ8866 TLMM-I2C dagu-bl-v4 (bypasses qci2c8250 D3 crash)
+        shell: python
+        run: |
+          from pathlib import Path
+
+          root = Path("repo/Sources/elish-backlight")
+
+          c_code = r'''/*
+           * elishbl.c - Dual-KTZ8866 TLMM bit-banged I2C KMDF driver for Xiaomi Pad 5 Pro 12.4 (dagu-bl-v4).
+           *
+           * Why TLMM bit-banged I2C instead of SPB/qci2c8250.sys:
+           *   - dagu-bl-v3 proved ACPI\QCOM2511\a (\_SB.IC10, qci2c8250.sys v1.0.2100.0) sits in
+           *     D3 (IdleInWorkingState=1) and causes an instant hardware reset inside
+           *     IOCTL_SPB_EXECUTE_SEQUENCE.
+           *   - dagu also has TWO KTZ8866 chips (verified from Rinko-Studio kona-pinctrl.dtsi &
+           *     pinctrl-kona.c):
+           *       Bus 0 (SE11 / ktz8866a@11): GPIO 60 (SDA), GPIO 61 (SCL) — TLMM_SOUTH (0x0F500000)
+           *       Bus 1 (SE9  / ktz8866b@11): GPIO 125 (SDA), GPIO 126 (SCL) — TLMM_SOUTH (0x0F500000)
+           *   - Same proven open-drain TLMM pattern as working dagu-audio-v1 (elish_cs35l41.c).
+           *   - Never touches GPIO 139 (HWEN), never touches qci2c, zero SPMI/VHF/timer/DisplayState.
+           */
+          #include <ntddk.h>
+          #include <wdf.h>
+          #include <ntstrsafe.h>
+          #include <stdarg.h>
+          #include "elishbl_ioctl.h"
+
+          NTSYSAPI NTSTATUS NTAPI ZwFlushBuffersFile(
+              _In_ HANDLE FileHandle,
+              _Out_ PIO_STATUS_BLOCK IoStatusBlock
+          );
+
+          #define BL_VER                      6UL
+          #define IOCTL_ELISHBL_RUN_STEP      0x8A112420u
+          #define IOCTL_ELISHBL_READ_BUS_REG  0x8A112424u /* in: (bus<<8)|reg, out: ULONG val */
+
+          #define KTZ_ADDR_7BIT               0x11u
+          #define KTZ_DEVICE_ID               0x01u
+          #define KTZ_BL_CFG1                 0x02u
+          #define KTZ_BL_CFG2                 0x03u
+          #define KTZ_BRT_LSB                 0x04u
+          #define KTZ_BRT_MSB                 0x05u
+          #define KTZ_BL_EN                   0x08u
+          #define KTZ_BIAS_CFG1               0x09u
+          #define KTZ_FLAG                    0x0Fu
+          #define KTZ_MAX_BRT                 2047u
+
+          #define TLMM_SOUTH_PHYS             0x0F500000ULL
+          #define CFG_OUTPUT                  (1u << 9)
+          #define NUM_BUSES                   2u
+
+          typedef struct _BUS_PINS {
+              ULONG sdaPin;
+              ULONG sclPin;
+              PCSTR label;
+          } BUS_PINS;
+
+          static const BUS_PINS g_busPins[NUM_BUSES] = {
+              { 60u,  61u,  "SE11/ktz8866a" },
+              { 125u, 126u, "SE9/ktz8866b"  },
+          };
+
+          typedef struct _DEV_CTX {
+              WDFWAITLOCK ioLock;
+              volatile UCHAR *pinPage[NUM_BUSES][2]; /* [bus][0=SDA, 1=SCL] */
+              ULONG savedCfg[NUM_BUSES][2];
+              ULONG savedIo[NUM_BUSES][2];
+              ULONG busMask;      /* bit 0 = SE11 detected, bit 1 = SE9 detected */
+              UCHAR savedEn[NUM_BUSES];
+              UCHAR savedLsb[NUM_BUSES];
+              UCHAR savedMsb[NUM_BUSES];
+              BOOLEAN blanked;
+              BOOLEAN symCreated;
+              ULONG minLevel;
+              ULONG maxLevel;
+              ULONG xfers;
+              ULONG errors;
+              ULONG lastError;
+              ULONG probeStage;
+          } DEV_CTX, *PDEV_CTX;
+          WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
+
+          DRIVER_INITIALIZE DriverEntry;
+          EVT_WDF_DRIVER_DEVICE_ADD KtzDeviceAdd;
+          EVT_WDF_DEVICE_PREPARE_HARDWARE KtzPrepare;
+          EVT_WDF_DEVICE_RELEASE_HARDWARE KtzRelease;
+          EVT_WDF_DEVICE_D0_ENTRY KtzD0Entry;
+          EVT_WDF_DEVICE_D0_EXIT KtzD0Exit;
+          EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL KtzIoDeviceControl;
+
+          static VOID DiagLog(PCSTR fmt, ...)
+          {
+              UNICODE_STRING us;
+              OBJECT_ATTRIBUTES oa;
+              IO_STATUS_BLOCK io;
+              HANDLE h = NULL;
+              CHAR body[240];
+              CHAR buf[280];
+              SIZE_T len = 0;
+              LARGE_INTEGER ticks;
+              va_list ap;
+
+              if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+
+              KeQueryTickCount(&ticks);
+              va_start(ap, fmt);
+              RtlStringCbVPrintfA(body, sizeof(body), fmt, ap);
+              va_end(ap);
+
+              RtlStringCbPrintfA(buf, sizeof(buf), "[%08llX] %s\r\n", (unsigned long long)ticks.QuadPart, body);
+              while (buf[len] && len < sizeof(buf) - 1) len++;
+
+              RtlInitUnicodeString(&us, L"\\SystemRoot\\Temp\\dagu_bl_v4.log");
+              InitializeObjectAttributes(&oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+              if (NT_SUCCESS(ZwCreateFile(
+                      &h,
+                      FILE_APPEND_DATA | SYNCHRONIZE,
+                      &oa,
+                      &io,
+                      NULL,
+                      FILE_ATTRIBUTE_NORMAL,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE,
+                      FILE_OPEN_IF,
+                      FILE_WRITE_THROUGH | FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                      NULL,
+                      0))) {
+                  ZwWriteFile(h, NULL, NULL, NULL, &io, buf, (ULONG)len, NULL, NULL);
+                  ZwFlushBuffersFile(h, &io);
+                  ZwClose(h);
+              }
+          }
+
+          static VOID KtzSaveDword(WDFDEVICE d, PCWSTR name, ULONG v)
+          {
+              WDFKEY k;
+              UNICODE_STRING n;
+              if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(d, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &k))) return;
+              RtlInitUnicodeString(&n, name);
+              WdfRegistryAssignULong(k, &n, v);
+              WdfRegistryClose(k);
+          }
+
+          static ULONG KtzReadDword(WDFDEVICE d, PCWSTR name, ULONG defVal)
+          {
+              WDFKEY k;
+              UNICODE_STRING n;
+              ULONG v = defVal;
+              if (NT_SUCCESS(WdfDeviceOpenRegistryKey(d, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
+                  RtlInitUnicodeString(&n, name);
+                  if (!NT_SUCCESS(WdfRegistryQueryULong(k, &n, &v))) v = defVal;
+                  WdfRegistryClose(k);
+              }
+              return v;
+          }
+
+          static __forceinline ULONG PinRdCfg(PDEV_CTX c, ULONG bus, ULONG idx)
+          {
+              return READ_REGISTER_ULONG((volatile ULONG *)(c->pinPage[bus][idx] + 0x0u));
+          }
+          static __forceinline ULONG PinRdIo(PDEV_CTX c, ULONG bus, ULONG idx)
+          {
+              return READ_REGISTER_ULONG((volatile ULONG *)(c->pinPage[bus][idx] + 0x4u));
+          }
+          static __forceinline VOID PinWrCfg(PDEV_CTX c, ULONG bus, ULONG idx, ULONG v)
+          {
+              WRITE_REGISTER_ULONG((volatile ULONG *)(c->pinPage[bus][idx] + 0x0u), v);
+          }
+          static __forceinline VOID PinWrIo(PDEV_CTX c, ULONG bus, ULONG idx, ULONG v)
+          {
+              WRITE_REGISTER_ULONG((volatile ULONG *)(c->pinPage[bus][idx] + 0x4u), v);
+          }
+
+          static __forceinline VOID I2cLine(PDEV_CTX c, ULONG bus, ULONG idx, BOOLEAN release)
+          {
+              PinWrIo(c, bus, idx, 0u);
+              PinWrCfg(c, bus, idx, release ? 0u : CFG_OUTPUT);
+          }
+          static __forceinline BOOLEAN I2cLevel(PDEV_CTX c, ULONG bus, ULONG idx)
+          {
+              return (PinRdIo(c, bus, idx) & 1u) != 0;
+          }
+          static __forceinline VOID I2cDelay(VOID)
+          {
+              KeStallExecutionProcessor(2u);
+          }
+
+          static BOOLEAN I2cTake(PDEV_CTX c, ULONG bus, BOOLEAN verbose)
+          {
+              ULONG i;
+              if (!c->pinPage[bus][0] || !c->pinPage[bus][1]) return FALSE;
+              for (i = 0; i < 2u; i++) {
+                  c->savedCfg[bus][i] = PinRdCfg(c, bus, i);
+                  c->savedIo[bus][i] = PinRdIo(c, bus, i);
+              }
+              if (verbose) {
+                  DiagLog("Take bus=%lu (%s): sda cfg=0x%08X io=0x%08X | scl cfg=0x%08X io=0x%08X",
+                      bus, g_busPins[bus].label,
+                      c->savedCfg[bus][0], c->savedIo[bus][0],
+                      c->savedCfg[bus][1], c->savedIo[bus][1]);
+              }
+              I2cLine(c, bus, 0, TRUE);
+              I2cLine(c, bus, 1, TRUE);
+              KeStallExecutionProcessor(10u);
+              if (!I2cLevel(c, bus, 0) || !I2cLevel(c, bus, 1)) {
+                  if (verbose) {
+                      DiagLog("Take bus=%lu ABORT: line low after release (sda=%d scl=%d)",
+                          bus, I2cLevel(c, bus, 0) ? 1 : 0, I2cLevel(c, bus, 1) ? 1 : 0);
+                  }
+                  for (i = 0; i < 2u; i++) {
+                      PinWrIo(c, bus, i, c->savedIo[bus][i] & 2u);
+                      PinWrCfg(c, bus, i, c->savedCfg[bus][i]);
+                  }
+                  return FALSE;
+              }
+              return TRUE;
+          }
+
+          static VOID I2cGive(PDEV_CTX c, ULONG bus)
+          {
+              ULONG i;
+              for (i = 0; i < 2u; i++) {
+                  PinWrIo(c, bus, i, c->savedIo[bus][i] & 2u);
+                  PinWrCfg(c, bus, i, c->savedCfg[bus][i]);
+              }
+          }
+
+          static VOID I2cStart(PDEV_CTX c, ULONG bus)
+          {
+              I2cLine(c, bus, 0, TRUE);
+              I2cLine(c, bus, 1, TRUE);
+              I2cDelay();
+              I2cLine(c, bus, 0, FALSE);
+              I2cDelay();
+              I2cLine(c, bus, 1, FALSE);
+              I2cDelay();
+          }
+
+          static VOID I2cStop(PDEV_CTX c, ULONG bus)
+          {
+              I2cLine(c, bus, 0, FALSE);
+              I2cDelay();
+              I2cLine(c, bus, 1, TRUE);
+              for (ULONG t = 0; t < 200u && !I2cLevel(c, bus, 1); t++) KeStallExecutionProcessor(1u);
+              I2cDelay();
+              I2cLine(c, bus, 0, TRUE);
+              I2cDelay();
+          }
+
+          static BOOLEAN I2cBit(PDEV_CTX c, ULONG bus, BOOLEAN out)
+          {
+              BOOLEAN in;
+              I2cLine(c, bus, 0, out);
+              I2cDelay();
+              I2cLine(c, bus, 1, TRUE);
+              for (ULONG t = 0; t < 200u && !I2cLevel(c, bus, 1); t++) KeStallExecutionProcessor(1u);
+              I2cDelay();
+              in = I2cLevel(c, bus, 0);
+              I2cLine(c, bus, 1, FALSE);
+              I2cDelay();
+              return in;
+          }
+
+          static BOOLEAN I2cWriteByte(PDEV_CTX c, ULONG bus, UCHAR b)
+          {
+              for (int i = 7; i >= 0; i--) {
+                  I2cBit(c, bus, ((b >> i) & 1u) != 0);
+              }
+              return !I2cBit(c, bus, TRUE); /* ACK = low */
+          }
+
+          static UCHAR I2cReadByte(PDEV_CTX c, ULONG bus, BOOLEAN ack)
+          {
+              UCHAR v = 0;
+              for (int i = 7; i >= 0; i--) {
+                  if (I2cBit(c, bus, TRUE)) v |= (UCHAR)(1u << i);
+              }
+              I2cBit(c, bus, !ack);
+              return v;
+          }
+
+          static NTSTATUS KtzReadReg(PDEV_CTX c, ULONG bus, UCHAR reg, UCHAR *val, BOOLEAN verbose)
+          {
+              BOOLEAN ok = FALSE;
+              if (bus >= NUM_BUSES || !val) return STATUS_INVALID_PARAMETER;
+              c->xfers++;
+              if (!I2cTake(c, bus, verbose)) {
+                  c->errors++;
+                  c->lastError = (ULONG)STATUS_DEVICE_BUSY;
+                  return STATUS_DEVICE_BUSY;
+              }
+              I2cStart(c, bus);
+              if (I2cWriteByte(c, bus, (UCHAR)(KTZ_ADDR_7BIT << 1)) &&
+                  I2cWriteByte(c, bus, reg)) {
+                  I2cStart(c, bus); /* repeated start */
+                  if (I2cWriteByte(c, bus, (UCHAR)((KTZ_ADDR_7BIT << 1) | 1u))) {
+                      *val = I2cReadByte(c, bus, FALSE);
+                      ok = TRUE;
+                  }
+              }
+              I2cStop(c, bus);
+              I2cGive(c, bus);
+              if (!ok) {
+                  c->errors++;
+                  c->lastError = (ULONG)STATUS_NO_SUCH_DEVICE;
+                  return STATUS_NO_SUCH_DEVICE;
+              }
+              return STATUS_SUCCESS;
+          }
+
+          static NTSTATUS KtzWriteReg(PDEV_CTX c, ULONG bus, UCHAR reg, UCHAR val)
+          {
+              BOOLEAN ok = FALSE;
+              if (bus >= NUM_BUSES) return STATUS_INVALID_PARAMETER;
+              c->xfers++;
+              if (!I2cTake(c, bus, FALSE)) {
+                  c->errors++;
+                  c->lastError = (ULONG)STATUS_DEVICE_BUSY;
+                  return STATUS_DEVICE_BUSY;
+              }
+              I2cStart(c, bus);
+              if (I2cWriteByte(c, bus, (UCHAR)(KTZ_ADDR_7BIT << 1)) &&
+                  I2cWriteByte(c, bus, reg) &&
+                  I2cWriteByte(c, bus, val)) {
+                  ok = TRUE;
+              }
+              I2cStop(c, bus);
+              I2cGive(c, bus);
+              if (!ok) {
+                  c->errors++;
+                  c->lastError = (ULONG)STATUS_NO_SUCH_DEVICE;
+                  return STATUS_NO_SUCH_DEVICE;
+              }
+              return STATUS_SUCCESS;
+          }
+
+          static ULONG PrimaryBus(PDEV_CTX c)
+          {
+              if (c->busMask & 1u) return 0u;
+              if (c->busMask & 2u) return 1u;
+              return 0u;
+          }
+
+          static NTSTATUS KtzSetBrightnessAll(PDEV_CTX c, ULONG level)
+          {
+              NTSTATUS finalSt = STATUS_DEVICE_NOT_READY;
+              ULONG anyOk = 0;
+              if (level > c->maxLevel) level = c->maxLevel;
+              if (level > KTZ_MAX_BRT) level = KTZ_MAX_BRT;
+              UCHAR lsb = (UCHAR)(level & 7u);
+              UCHAR msb = (UCHAR)((level >> 3) & 0xFFu);
+
+              for (ULONG bus = 0; bus < NUM_BUSES; bus++) {
+                  if (!(c->busMask & (1u << bus))) continue;
+                  NTSTATUS st = KtzWriteReg(c, bus, KTZ_BRT_LSB, lsb);
+                  if (NT_SUCCESS(st)) st = KtzWriteReg(c, bus, KTZ_BRT_MSB, msb);
+                  if (NT_SUCCESS(st)) {
+                      c->savedLsb[bus] = lsb;
+                      c->savedMsb[bus] = msb;
+                      anyOk = 1u;
+                  } else {
+                      finalSt = st;
+                  }
+              }
+              return anyOk ? STATUS_SUCCESS : finalSt;
+          }
+
+          static NTSTATUS ProbeOneBus(PDEV_CTX c, ULONG bus, PULONG outPacked)
+          {
+              UCHAR id = 0, lsb = 0, msb = 0, en = 0;
+              NTSTATUS st;
+              DiagLog("ProbeOneBus bus=%lu (%s) enter", bus, g_busPins[bus].label);
+              st = KtzReadReg(c, bus, KTZ_DEVICE_ID, &id, TRUE);
+              DiagLog("ProbeOneBus bus=%lu id=0x%02X st=0x%08X", bus, id, (ULONG)st);
+              if (NT_SUCCESS(st)) {
+                  KtzReadReg(c, bus, KTZ_BRT_LSB, &lsb, FALSE);
+                  KtzReadReg(c, bus, KTZ_BRT_MSB, &msb, FALSE);
+                  KtzReadReg(c, bus, KTZ_BL_EN, &en, FALSE);
+                  ULONG brt = ((ULONG)msb << 3) | (lsb & 7u);
+                  DiagLog("ProbeOneBus bus=%lu READY id=0x%02X bl_en=0x%02X brt=%lu", bus, id, en, brt);
+                  c->busMask |= (1u << bus);
+                  c->savedLsb[bus] = lsb;
+                  c->savedMsb[bus] = msb;
+                  c->savedEn[bus] = en;
+                  if (outPacked) *outPacked = ((ULONG)id << 24) | ((ULONG)en << 16) | (brt & 0xFFFFu);
+              }
+              return st;
+          }
+
+          static NTSTATUS ProbeAllRegs(WDFDEVICE dev, PDEV_CTX c, PULONG outPacked)
+          {
+              static const UCHAR regs[] = { KTZ_DEVICE_ID, KTZ_BL_CFG1, KTZ_BL_CFG2, KTZ_BRT_LSB, KTZ_BRT_MSB, KTZ_BL_EN, KTZ_BIAS_CFG1, KTZ_FLAG };
+              ULONG pbus, i, okmask = 0, brt = 0;
+              UCHAR v[sizeof(regs)] = { 0 };
+              NTSTATUS first = STATUS_SUCCESS;
+
+              for (ULONG b = 0; b < NUM_BUSES; b++) {
+                  if (!(c->busMask & (1u << b))) ProbeOneBus(c, b, NULL);
+              }
+              if (!c->busMask) return STATUS_DEVICE_NOT_READY;
+
+              pbus = PrimaryBus(c);
+              for (i = 0; i < sizeof(regs); i++) {
+                  NTSTATUS st = KtzReadReg(c, pbus, regs[i], &v[i], FALSE);
+                  DiagLog("ProbeAll pbus=%lu reg=0x%02X val=0x%02X st=0x%08X", pbus, regs[i], v[i], (ULONG)st);
+                  if (NT_SUCCESS(st)) okmask |= 1u << i;
+                  else if (NT_SUCCESS(first)) first = st;
+              }
+              brt = ((ULONG)v[4] << 3) | (v[3] & 7u);
+              c->blanked = ((v[5] & 0x40u) == 0);
+              KtzSaveDword(dev, L"KtzBusMask", c->busMask);
+              KtzSaveDword(dev, L"KtzReadOkMask", okmask);
+              KtzSaveDword(dev, L"KtzFirstError", (ULONG)first);
+              KtzSaveDword(dev, L"KtzDeviceId", v[0]);
+              KtzSaveDword(dev, L"KtzBlEn", v[5]);
+              KtzSaveDword(dev, L"KtzBrightnessNow", brt);
+              if (outPacked) *outPacked = (c->busMask << 24) | (okmask << 16) | (brt & 0xFFFFu);
+              return first;
+          }
+
+          VOID KtzIoDeviceControl(WDFQUEUE q, WDFREQUEST req, size_t outLen, size_t inLen, ULONG code)
+          {
+              WDFDEVICE dev = WdfIoQueueGetDevice(q);
+              PDEV_CTX c = GetCtx(dev);
+              NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST;
+              ULONG_PTR info = 0;
+              UNREFERENCED_PARAMETER(outLen);
+              UNREFERENCED_PARAMETER(inLen);
+
+              if (code == IOCTL_ELISHBL_WAIT_PWRKEY ||
+                  code == IOCTL_ELISHBL_SET_PWRKEY ||
+                  code == IOCTL_ELISHBL_READ_PON) {
+                  WdfRequestComplete(req, STATUS_NOT_SUPPORTED);
+                  return;
+              }
+
+              WdfWaitLockAcquire(c->ioLock, NULL);
+              switch (code) {
+              case IOCTL_ELISHBL_RUN_STEP: {
+                  PULONG stepIn = NULL, valOut = NULL;
+                  st = WdfRequestRetrieveInputBuffer(req, sizeof(ULONG), (PVOID *)&stepIn, NULL);
+                  if (NT_SUCCESS(st)) {
+                      st = WdfRequestRetrieveOutputBuffer(req, sizeof(ULONG), (PVOID *)&valOut, NULL);
+                  }
+                  if (NT_SUCCESS(st) && stepIn && valOut) {
+                      ULONG step = *stepIn;
+                      *valOut = 0;
+                      DiagLog("RUN_STEP enter step=%lu", step);
+                      if (step == 0u) {
+                          *valOut = BL_VER;
+                          st = STATUS_SUCCESS;
+                      } else if (step == 1u) {
+                          st = ProbeOneBus(c, 0u, valOut);
+                      } else if (step == 2u) {
+                          st = ProbeOneBus(c, 1u, valOut);
+                      } else if (step == 3u) {
+                          st = ProbeAllRegs(dev, c, valOut);
+                      } else {
+                          st = STATUS_INVALID_PARAMETER;
+                      }
+                      info = sizeof(ULONG);
+                      DiagLog("RUN_STEP exit step=%lu st=0x%08X out=0x%08X mask=0x%lX", step, (ULONG)st, *valOut, c->busMask);
+                  }
+                  break;
+              }
+              case IOCTL_ELISHBL_READ_BUS_REG: {
+                  PULONG inP = NULL, outP = NULL;
+                  st = WdfRequestRetrieveInputBuffer(req, sizeof(ULONG), (PVOID *)&inP, NULL);
+                  if (NT_SUCCESS(st)) {
+                      st = WdfRequestRetrieveOutputBuffer(req, sizeof(ULONG), (PVOID *)&outP, NULL);
+                  }
+                  if (NT_SUCCESS(st) && inP && outP) {
+                      ULONG bus = (*inP >> 8) & 0xFFu;
+                      UCHAR reg = (UCHAR)(*inP & 0xFFu);
+                      UCHAR val = 0;
+                      if (bus >= NUM_BUSES || reg > 0x17u) {
+                          st = STATUS_INVALID_PARAMETER;
+                      } else {
+                          st = KtzReadReg(c, bus, reg, &val, FALSE);
+                          if (NT_SUCCESS(st)) {
+                              *outP = (ULONG)val;
+                              info = sizeof(ULONG);
+                          }
+                      }
+                  }
+                  break;
+              }
+              case IOCTL_ELISHBL_GET_INFO: {
+                  ELISHBL_INFO *out = NULL;
+                  st = WdfRequestRetrieveOutputBuffer(req, sizeof(ELISHBL_INFO), (PVOID *)&out, NULL);
+                  if (NT_SUCCESS(st) && out) {
+                      RtlZeroMemory(out, sizeof(*out));
+                      out->Version = BL_VER;
+                      out->MaxLevel = c->maxLevel;
+                      out->MinLevel = c->minLevel;
+                      out->LastError = c->lastError;
+                      out->Xfers = c->xfers;
+                      out->Errors = c->errors;
+                      out->Reserved = c->busMask;
+                      if (c->busMask) {
+                          ULONG pbus = PrimaryBus(c);
+                          out->State |= ELISHBL_ST_SPB_OK;
+                          if (c->blanked) out->State |= ELISHBL_ST_BLANKED;
+                          for (UCHAR r = 0; r < 24; r++) {
+                              UCHAR v = 0;
+                              if (NT_SUCCESS(KtzReadReg(c, pbus, r, &v, FALSE))) out->Regs[r] = v;
+                          }
+                          if (((out->Regs[KTZ_DEVICE_ID] >> 3) & 7) == 4) out->State |= ELISHBL_ST_CHIP_OK;
+                          if (out->Regs[KTZ_BL_EN] & 0x40) out->State |= ELISHBL_ST_BL_EN;
+                          out->Level = ((ULONG)out->Regs[KTZ_BRT_MSB] << 3) | (out->Regs[KTZ_BRT_LSB] & 7);
+                      }
+                      info = sizeof(*out);
+                  }
+                  break;
+              }
+              case IOCTL_ELISHBL_SET_LEVEL: {
+                  ELISHBL_SET *in = NULL;
+                  st = WdfRequestRetrieveInputBuffer(req, sizeof(ELISHBL_SET), (PVOID *)&in, NULL);
+                  if (NT_SUCCESS(st) && in) {
+                      ULONG lvl = in->Level;
+                      if (lvl > c->maxLevel) lvl = c->maxLevel;
+                      if (!(in->Flags & ELISHBL_SETF_BELOWMIN) && lvl < c->minLevel) {
+                          st = STATUS_INVALID_PARAMETER;
+                      } else {
+                          DiagLog("SET_LEVEL lvl=%lu flags=0x%X mask=0x%lX", lvl, in->Flags, c->busMask);
+                          st = KtzSetBrightnessAll(c, lvl);
+                          DiagLog("SET_LEVEL done st=0x%08X", (ULONG)st);
+                          if (NT_SUCCESS(st) && (in->Flags & ELISHBL_SETF_PERSIST)) {
+                              KtzSaveDword(dev, L"BootLevel", lvl);
+                          }
+                      }
+                  }
+                  break;
+              }
+              case IOCTL_ELISHBL_READ_REG: {
+                  PULONG regIn = NULL, valOut = NULL;
+                  st = WdfRequestRetrieveInputBuffer(req, sizeof(ULONG), (PVOID *)&regIn, NULL);
+                  if (NT_SUCCESS(st)) {
+                      st = WdfRequestRetrieveOutputBuffer(req, sizeof(ULONG), (PVOID *)&valOut, NULL);
+                  }
+                  if (NT_SUCCESS(st) && regIn && valOut) {
+                      UCHAR reg = (UCHAR)*regIn;
+                      if (reg > 0x17u) {
+                          st = STATUS_INVALID_PARAMETER;
+                      } else if (!c->busMask) {
+                          st = STATUS_DEVICE_NOT_READY;
+                      } else {
+                          UCHAR v = 0;
+                          st = KtzReadReg(c, PrimaryBus(c), reg, &v, FALSE);
+                          if (NT_SUCCESS(st)) {
+                              *valOut = v;
+                              info = sizeof(ULONG);
+                          }
+                      }
+                  }
+                  break;
+              }
+              case IOCTL_ELISHBL_SET_POWER: {
+                  PULONG pwr = NULL;
+                  st = WdfRequestRetrieveInputBuffer(req, sizeof(ULONG), (PVOID *)&pwr, NULL);
+                  if (NT_SUCCESS(st) && pwr) {
+                      ULONG wantOn = (*pwr != 0) ? 1u : 0u;
+                      ULONG anyOk = 0;
+                      NTSTATUS lastSt = STATUS_DEVICE_NOT_READY;
+                      DiagLog("SET_POWER wantOn=%lu mask=0x%lX", wantOn, c->busMask);
+                      for (ULONG b = 0; b < NUM_BUSES; b++) {
+                          if (!(c->busMask & (1u << b))) continue;
+                          UCHAR en = 0;
+                          NTSTATUS s2 = KtzReadReg(c, b, KTZ_BL_EN, &en, FALSE);
+                          if (NT_SUCCESS(s2)) {
+                              en = wantOn ? (UCHAR)(en | 0x40u) : (UCHAR)(en & ~0x40u);
+                              s2 = KtzWriteReg(c, b, KTZ_BL_EN, en);
+                              if (NT_SUCCESS(s2)) {
+                                  c->savedEn[b] = en;
+                                  anyOk = 1u;
+                              }
+                          }
+                          if (!NT_SUCCESS(s2)) lastSt = s2;
+                      }
+                      if (anyOk) {
+                          c->blanked = (wantOn == 0u);
+                          st = STATUS_SUCCESS;
+                      } else {
+                          st = lastSt;
+                      }
+                  }
+                  break;
+              }
+              default:
+                  st = STATUS_INVALID_DEVICE_REQUEST;
+                  break;
+              }
+              WdfWaitLockRelease(c->ioLock);
+              WdfRequestCompleteWithInformation(req, st, info);
+          }
+
+          NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
+          {
+              WDF_DRIVER_CONFIG cfg;
+              NTSTATUS st;
+              DiagLog("=== dagu-bl-v4 (TLMM dual-KTZ8866) DriverEntry ===");
+              WDF_DRIVER_CONFIG_INIT(&cfg, KtzDeviceAdd);
+              st = WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+              DiagLog("DriverEntry WdfDriverCreate st=0x%08X", (ULONG)st);
+              return st;
+          }
+
+          NTSTATUS KtzDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
+          {
+              WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+              WDF_OBJECT_ATTRIBUTES a;
+              WDFDEVICE dev;
+              WDF_IO_QUEUE_CONFIG qc;
+              PDEV_CTX c;
+              NTSTATUS st;
+              DECLARE_CONST_UNICODE_STRING(sym, L"\\DosDevices\\ElishBacklight");
+              UNREFERENCED_PARAMETER(drv);
+
+              WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
+              pnp.EvtDevicePrepareHardware = KtzPrepare;
+              pnp.EvtDeviceReleaseHardware = KtzRelease;
+              pnp.EvtDeviceD0Entry = KtzD0Entry;
+              pnp.EvtDeviceD0Exit = KtzD0Exit;
+              WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
+
+              WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&a, DEV_CTX);
+              st = WdfDeviceCreate(&init, &a, &dev);
+              if (!NT_SUCCESS(st)) return st;
+
+              c = GetCtx(dev);
+              c->minLevel = 50;
+              c->maxLevel = KTZ_MAX_BRT;
+
+              WDF_OBJECT_ATTRIBUTES_INIT(&a);
+              a.ParentObject = dev;
+              st = WdfWaitLockCreate(&a, &c->ioLock);
+              if (!NT_SUCCESS(st)) return st;
+
+              WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qc, WdfIoQueueDispatchParallel);
+              qc.EvtIoDeviceControl = KtzIoDeviceControl;
+              WDF_OBJECT_ATTRIBUTES_INIT(&a);
+              a.ExecutionLevel = WdfExecutionLevelPassive;
+              st = WdfIoQueueCreate(dev, &qc, &a, WDF_NO_HANDLE);
+              if (!NT_SUCCESS(st)) return st;
+
+              if (NT_SUCCESS(WdfDeviceCreateSymbolicLink(dev, &sym))) c->symCreated = TRUE;
+              DiagLog("KtzDeviceAdd ok symCreated=%d", c->symCreated ? 1 : 0);
+              return STATUS_SUCCESS;
+          }
+
+          NTSTATUS KtzPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
+          {
+              PDEV_CTX c = GetCtx(dev);
+              UNREFERENCED_PARAMETER(raw);
+              UNREFERENCED_PARAMETER(xl);
+
+              for (ULONG b = 0; b < NUM_BUSES; b++) {
+                  ULONG pins[2] = { g_busPins[b].sdaPin, g_busPins[b].sclPin };
+                  for (ULONG i = 0; i < 2u; i++) {
+                      PHYSICAL_ADDRESS pa;
+                      pa.QuadPart = (LONGLONG)(TLMM_SOUTH_PHYS + (ULONG64)pins[i] * 0x1000ULL);
+                      c->pinPage[b][i] = (volatile UCHAR *)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+                      if (!c->pinPage[b][i]) {
+                          DiagLog("KtzPrepare FAIL map pin=%lu pa=0x%llX", pins[i], (unsigned long long)pa.QuadPart);
+                          return STATUS_INSUFFICIENT_RESOURCES;
+                      }
+                      DiagLog("KtzPrepare mapped pin=%lu pa=0x%llX cfg=0x%08X io=0x%08X",
+                          pins[i], (unsigned long long)pa.QuadPart, PinRdCfg(c, b, i), PinRdIo(c, b, i));
+                  }
+              }
+
+              c->probeStage = KtzReadDword(dev, L"ProbeStage", 0u);
+              c->minLevel = KtzReadDword(dev, L"MinLevel", 50u);
+              c->maxLevel = KtzReadDword(dev, L"MaxLevel", KTZ_MAX_BRT);
+              if (c->minLevel > KTZ_MAX_BRT) c->minLevel = 50u;
+              if (c->maxLevel < 1u || c->maxLevel > KTZ_MAX_BRT) c->maxLevel = KTZ_MAX_BRT;
+              if (c->minLevel > c->maxLevel) c->minLevel = c->maxLevel;
+              KtzSaveDword(dev, L"KtzTlmmI2cVer", 4u);
+              DiagLog("KtzPrepare exit ProbeStage=%lu min=%lu max=%lu", c->probeStage, c->minLevel, c->maxLevel);
+              return STATUS_SUCCESS;
+          }
+
+          NTSTATUS KtzRelease(WDFDEVICE dev, WDFCMRESLIST xl)
+          {
+              PDEV_CTX c = GetCtx(dev);
+              UNREFERENCED_PARAMETER(xl);
+              WdfWaitLockAcquire(c->ioLock, NULL);
+              for (ULONG b = 0; b < NUM_BUSES; b++) {
+                  for (ULONG i = 0; i < 2u; i++) {
+                      if (c->pinPage[b][i]) {
+                          MmUnmapIoSpace((PVOID)c->pinPage[b][i], PAGE_SIZE);
+                          c->pinPage[b][i] = NULL;
+                      }
+                  }
+              }
+              WdfWaitLockRelease(c->ioLock);
+              DiagLog("KtzRelease exit");
+              return STATUS_SUCCESS;
+          }
+
+          NTSTATUS KtzD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
+          {
+              PDEV_CTX c = GetCtx(dev);
+              DiagLog("KtzD0Entry prev=D%d ProbeStage=%lu", (int)prev - 1, c->probeStage);
+              if (c->probeStage >= 1u) {
+                  WdfWaitLockAcquire(c->ioLock, NULL);
+                  ULONG packed = 0;
+                  ProbeAllRegs(dev, c, &packed);
+                  DiagLog("KtzD0Entry auto-probe mask=0x%lX packed=0x%08X", c->busMask, packed);
+                  ULONG want = KtzReadDword(dev, L"BootLevel", 0xFFFFFFFFUL);
+                  if (c->busMask && want != 0xFFFFFFFFUL) {
+                      if (want == 0) want = 1;
+                      NTSTATUS st = KtzSetBrightnessAll(c, want);
+                      DiagLog("KtzD0Entry BootLevel=%lu st=0x%08X", want, (ULONG)st);
+                      KtzSaveDword(dev, L"KtzLastSetStatus", (ULONG)st);
+                  }
+                  WdfWaitLockRelease(c->ioLock);
+              }
+              return STATUS_SUCCESS;
+          }
+
+          NTSTATUS KtzD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE target)
+          {
+              UNREFERENCED_PARAMETER(dev);
+              DiagLog("KtzD0Exit target=D%d", (int)target - 1);
+              return STATUS_SUCCESS;
+          }
+          '''
+          (root / "elishbl.c").write_text(c_code, encoding="utf-8")
+
+          proj = root / "elishbl.vcxproj"
+          ptxt = proj.read_text(encoding="utf-8")
+          ptxt = ptxt.replace("$(DDK_LIB_PATH)VhfKm.lib;", "")
+          proj.write_text(ptxt, encoding="utf-8")
+
+          inf_code = r''';
+          ; elishbl.inf - Dual-KTZ8866 TLMM-I2C backlight (Xiaomi Pad 5 Pro 12.4 / dagu-bl-v4)
+          ;
+          [Version]
+          Signature   = "$WINDOWS NT$"
+          Class       = System
+          ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+          Provider    = %Mfg%
+          CatalogFile = elishbl.cat
+          DriverVer   = 12/27/2026,3.4.0.1
+          PnpLockdown = 1
+
+          [DestinationDirs]
+          DefaultDestDir = 13
+
+          [SourceDisksNames]
+          1 = %Disk%,,,""
+
+          [SourceDisksFiles]
+          elishbl.sys = 1,,
+
+          [Manufacturer]
+          %Mfg% = Std,NTARM64.10.0...16299
+
+          [Std.NTARM64.10.0...16299]
+          %Desc% = Ktz_Inst, ACPI\ELIS8866
+
+          [Ktz_Inst.NT]
+          CopyFiles = Ktz_Files
+
+          [Ktz_Files]
+          elishbl.sys
+
+          [Ktz_Inst.NT.HW]
+          AddReg = Ktz_HW
+
+          [Ktz_HW]
+          HKR,,ProbeStage,0x00010003,0
+          HKR,,MinLevel,0x00010003,50
+          HKR,,MaxLevel,0x00010003,2047
+          HKR,,BootLevel,0x00010003,0xFFFFFFFF
+          HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GRGW;;;WD)"
+
+          [Ktz_Inst.NT.Services]
+          AddService = elishbl, 0x00000002, Ktz_Svc
+
+          [Ktz_Svc]
+          DisplayName   = %Desc%
+          ServiceType   = 1
+          StartType     = 3
+          ErrorControl  = 0
+          ServiceBinary = %13%\elishbl.sys
+
+          [Ktz_Inst.NT.Wdf]
+          KmdfService = elishbl, Ktz_Wdf
+
+          [Ktz_Wdf]
+          KmdfLibraryVersion = 1.31
+
+          [Strings]
+          Mfg  = "Xiaomi Pad 5 Pro 12.4 Windows Project (dagu)"
+          Disk = "dagu-bl-v4 install disk"
+          Desc = "Xiaomi Pad 5 Pro 12.4 Dual Backlight (KTZ8866 TLMM-I2C v4)"
+          '''
+          (root / "elishbl.inf").write_text(inf_code, encoding="utf-8")
+          print("TLMM_DUAL_BL_V4_WRITTEN")
+
+      - name: Compile and Test-Sign dagu-bl-v4 ARM64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $kit = Get-ChildItem "$kits\bin" -Directory | Where-Object {
+            (Test-Path "$($_.FullName)\x86\inf2cat.exe") -and
+            (Test-Path "$($_.FullName)\x64\signtool.exe") -and
+            (Test-Path "$kits\Lib\$($_.Name)\km\arm64\ntoskrnl.lib")
+          } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$kit) { throw "Missing ARM64 WDK!" }
+          $env:PATH = "$($kit.FullName)\x64;$($kit.FullName)\x86;$env:PATH"
+
+          Push-Location "repo\Sources\elish-backlight"
+          msbuild elishbl.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:EnableInf2cat=false /p:ApiValidator_Enable=false /p:InfVerif_Enable=false /p:RunInfVerif=false /p:SignMode=Off /p:TargetPlatformVersion="$($kit.Name)" /m
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild dagu-bl-v4 failed!" }
+
+          $utcDate = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy")
+          $infContent = Get-Content "elishbl.inf" -Raw
+          $infContent = $infContent -replace 'DriverVer\s*=.*', "DriverVer   = $utcDate,3.4.0.1"
+          Set-Content -Path "elishbl.inf" -Value $infContent -Encoding ASCII
+
+          $outDir = (Resolve-Path ".").Path + "\pkg"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item "ARM64\Release\elishbl.sys" "$outDir\elishbl.sys" -Force
+          Copy-Item "elishbl.inf" "$outDir\elishbl.inf" -Force
+
+          & "$($kit.FullName)\x86\inf2cat.exe" /driver:"$outDir" /os:10_RS5_ARM64
+          if ($LASTEXITCODE -ne 0) { throw "inf2cat dagu-bl-v4 failed!" }
+
+          $certName = "dagu-bl-v4-ci-$env:GITHUB_RUN_ID"
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$certName" -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256
+          Export-Certificate -Cert $cert -FilePath "$outDir\DaguBlV4Cert.cer" -Force | Out-Null
+          signtool sign /v /fd SHA256 /n "$certName" "$outDir\elishbl.sys"
+          if ($LASTEXITCODE -ne 0) { throw "signtool sys failed!" }
+          signtool sign /v /fd SHA256 /n "$certName" "$outDir\elishbl.cat"
+          if ($LASTEXITCODE -ne 0) { throw "signtool cat failed!" }
+          Get-ChildItem "$outDir" | Format-Table Name, Length -AutoSize
+          Pop-Location
+
+      - name: Upload dagu-bl-v4 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dagu-bl-v4-arm64
+          path: repo/Sources/elish-backlight/pkg
