@@ -104,7 +104,13 @@ jobs:
         working-directory: kshim
         run: |
           export PATH="$GITHUB_WORKSPACE/venv/bin:$PATH"
-          bash scripts/build_runtime.sh config/elish_defconfig out/runtime
+          if ! bash scripts/build_runtime.sh config/elish_defconfig out/runtime; then
+            echo "=== configure.log ==="
+            cat out/runtime/configure.log || true
+            echo "=== build.log ==="
+            cat out/runtime/build.log || true
+            exit 1
+          fi
           ls -lh out/runtime.bin
           test "$(stat -c %s out/runtime.bin)" -eq 4194304
 
