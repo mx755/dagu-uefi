@@ -167,21 +167,25 @@ jobs:
           assert n3 == 1, f"Expected KtzDisplayState guard, got {n3}"
 
           # Read PwrKeyToggle and DisplayStateBlank from Device Parameters in KtzD0Entry
-          old_block = """        RtlInitUnicodeString(&n, L"MaxLevel");
-        if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want)) && want >= 1 && want <= KTZ_MAX_BRT) c->maxLevel = want;"""
-          new_block = old_block + """
-        RtlInitUnicodeString(&n, L"PwrKeyToggle");
-        if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want))) c->pwrKeyToggle = want ? 1u : 0u;
-        RtlInitUnicodeString(&n, L"DisplayStateBlank");
-        if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want))) c->displayStateBlank = want ? 1u : 0u;
-        KtzSaveDword(dev, L"KtzPwrKeyToggle", c->pwrKeyToggle);
-        KtzSaveDword(dev, L"KtzDisplayStateBlank", c->displayStateBlank);"""
+          old_block = (
+              '        RtlInitUnicodeString(&n, L"MaxLevel");\n'
+              '        if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want)) && want >= 1 && want <= KTZ_MAX_BRT) c->maxLevel = want;'
+          )
+          new_block = (
+              old_block + '\n'
+              '        RtlInitUnicodeString(&n, L"PwrKeyToggle");\n'
+              '        if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want))) c->pwrKeyToggle = want ? 1u : 0u;\n'
+              '        RtlInitUnicodeString(&n, L"DisplayStateBlank");\n'
+              '        if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want))) c->displayStateBlank = want ? 1u : 0u;\n'
+              '        KtzSaveDword(dev, L"KtzPwrKeyToggle", c->pwrKeyToggle);\n'
+              '        KtzSaveDword(dev, L"KtzDisplayStateBlank", c->displayStateBlank);'
+          )
           assert old_block in text, "MaxLevel block not found"
           text = text.replace(old_block, new_block, 1)
 
           # Only start power-key polling timer when explicitly enabled (PwrKeyToggle=1)
-          old_timer = """    if (c->ponApid >= 0 && c->spmiObs && c->pwrTimer) {"""
-          new_timer = """    if (c->pwrKeyToggle && c->ponApid >= 0 && c->spmiObs && c->pwrTimer) {"""
+          old_timer = '    if (c->ponApid >= 0 && c->spmiObs && c->pwrTimer) {'
+          new_timer = '    if (c->pwrKeyToggle && c->ponApid >= 0 && c->spmiObs && c->pwrTimer) {'
           assert old_timer in text, "pwrTimer check not found"
           text = text.replace(old_timer, new_timer, 1)
 
