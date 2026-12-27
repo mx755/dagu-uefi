@@ -163,28 +163,22 @@ jobs:
           )
           assert n3 == 1, f"Expected KtzDisplayState guard, got {n3}"
 
-          # Read PwrKeyToggle and DisplayStateBlank from Device Parameters in KtzD0Entry
+          # Read DisplayStateBlank from Device Parameters in KtzD0Entry (default 0: never kill KTZ_BL_EN)
           old_block = (
               '        RtlInitUnicodeString(&n, L"MaxLevel");\n'
               '        if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want)) && want >= 1 && want <= KTZ_MAX_BRT) c->maxLevel = want;'
           )
           new_block = (
               old_block + '\n'
-              '        RtlInitUnicodeString(&n, L"PwrKeyToggle");\n'
-              '        if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want))) c->pwrKeyToggle = want ? 1u : 0u;\n'
               '        RtlInitUnicodeString(&n, L"DisplayStateBlank");\n'
               '        if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want))) c->displayStateBlank = want ? 1u : 0u;\n'
-              '        KtzSaveDword(dev, L"KtzPwrKeyToggle", c->pwrKeyToggle);\n'
               '        KtzSaveDword(dev, L"KtzDisplayStateBlank", c->displayStateBlank);'
           )
           assert old_block in text, "MaxLevel block not found"
           text = text.replace(old_block, new_block, 1)
 
-          # Only start power-key polling timer when explicitly enabled (PwrKeyToggle=1)
-          old_timer = '    if (c->ponApid >= 0 && c->spmiObs && c->pwrTimer) {'
-          new_timer = '    if (c->pwrKeyToggle && c->ponApid >= 0 && c->spmiObs && c->pwrTimer) {'
-          assert old_timer in text, "pwrTimer check not found"
-          text = text.replace(old_timer, new_timer, 1)
+          # Upstream already gates power-key timer behind c->pwrKeyEnabled (FALSE by default)
+          assert "c->pwrKeyEnabled" in text, "pwrKeyEnabled not found in upstream elishbl.c"
 
           bl.write_text(text, encoding="utf-8")
 
@@ -266,7 +260,7 @@ jobs:
           from pathlib import Path
           import re
 
-          c = Path("repo/Sources/elish-rgpu/elishgpu.c")
+          c = Path("repo/Sources/elish-rgpu/kmd/wddm/elishgpu.c")
           text = c.read_text(encoding="utf-8")
 
           # Add read-only L81A DPU probe right before DxgkInitialize (zero writes!)
@@ -356,19 +350,22 @@ jobs:
           $inc = @(
             "$kits\Include\$($kit.Name)\km",
             "$kits\Include\$($kit.Name)\km\crt",
-            "$kits\Include\$($kit.Name)\shared"
+            "$kits\Include\$($kit.Name)\shared",
+            "$kits\Include\$($kit.Name)\um",
+            "$srcDir",
+            "$srcDir\kmd\wddm"
           )
           $defs = @('_ARM64_', 'ARM64', '_WIN64', 'STD_CALL', 'CONDITION_HANDLING=1', 'NT_INST=0',
             'WIN32=100', '_NT1X_=100', 'WINNT=1', '_WIN32_WINNT=0x0A00', 'WINVER=0x0A00',
             'NTDDI_VERSION=0x0A000008', 'POOL_NX_OPTIN=1', '_USE_DECLSPECS_FOR_SAL=1',
-            'DXGKDDI_INTERFACE_VERSION=0x5023')
+            'DXGKDDI_INTERFACE_VERSION=0x5023', 'ELISH_KERNEL_MODE')
           $clArgs = @('/nologo', '/c', '/kernel', '/Zi', '/W3', '/O2', '/Oy-', '/GS-', '/Gy', '/GF',
             '/Zp8', '/Zc:wchar_t-', '/Zc:forScope', '/Zc:inline', '/fp:precise', '/Qspectre',
             '/wd4146', '/wd4214', '/wd4201', '/wd4324', '/wd4996', '/wd4068', '/FS', "/Fd$out\elishgpu.pdb") +
             ($defs | ForEach-Object { "/D$_" }) + ($inc | ForEach-Object { "/I$_" })
 
           $obj = @()
-          foreach ($f in @('elishgpu.c', 'gpu_boot.c', 'gmu_fw.c', 'gmu_boot.c', 'gmu_hfi.c', 'gpu_smmu.c', 'gmu_run.c', 'gpu_cp.c')) {
+          foreach ($f in @('kmd\wddm\elishgpu.c', 'kmd\wddm\msm_bo_sync.c', 'gpu_boot.c', 'gmu_fw.c', 'gmu_boot.c', 'gmu_hfi.c', 'gpu_smmu.c', 'gmu_run.c', 'gpu_cp.c', 'gmu_dcvs_compat.c')) {
             $o1 = "$out\obj\" + [IO.Path]::GetFileNameWithoutExtension($f) + '.obj'
             & "$bin\cl.exe" @clArgs "/Fo$o1" "$srcDir\$f"
             if ($LASTEXITCODE -ne 0) { throw "cl failed on $f" }
