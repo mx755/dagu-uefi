@@ -1,0 +1,415 @@
+name: Build dagu Native Drivers (Audio / Backlight / GPU)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-dagu-suite.yml"
+
+jobs:
+  build-dagu-audio:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Clone elish driver sources
+        run: git clone --depth=1 https://github.com/lgs3137/windows_oem_xiaomi_elish.git repo
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: '[17.0,18.0)'
+
+      - name: Patch elish-audio for dagu 4-speaker CS35L41 (DTS verified)
+        shell: pwsh
+        run: |
+          python - << 'PY'
+          from pathlib import Path
+          import re
+
+          cs = Path("repo/Sources/elish-audio/elish_cs35l41.c")
+          text = cs.read_text(encoding="utf-8")
+
+          # Exact dagu-sm8250.dtsi 4-speaker CS35L41 mapping:
+          #   QUP0 SE1 (bus 0): 0x40 BR (rst=6, left), 0x41 BL (rst=62, right)
+          #   QUP0 SE3 (bus 1): 0x41 TL (rst=78, left), 0x43 TR (rst=144, left)
+          text, n1 = re.subn(
+              r"#define\s+ELISH_NUM_AMPS\s+8u",
+              "#define ELISH_NUM_AMPS      4u",
+              text,
+          )
+          assert n1 == 1, f"Expected 1 ELISH_NUM_AMPS define, got {n1}"
+
+          new_table = """static const ELISH_AMP_DESC g_amps[ELISH_NUM_AMPS] = {
+              { 0, 0x40, "brh", 6u,   FALSE }, /* dagu Speaker5 BR (QUP0 SE1, GPIO 6) */
+              { 0, 0x41, "blh", 62u,  TRUE  }, /* dagu Speaker6 BL (QUP0 SE1, GPIO 62, right) */
+              { 1, 0x41, "tlh", 78u,  FALSE }, /* dagu Speaker2 TL (QUP0 SE3, GPIO 78) */
+              { 1, 0x43, "trl", 144u, FALSE }, /* dagu Speaker3 TR (QUP0 SE3, GPIO 144) */
+          };"""
+          text, n2 = re.subn(
+              r"static const ELISH_AMP_DESC g_amps\[ELISH_NUM_AMPS\]\s*=\s*\{.*?\};",
+              new_table,
+              text,
+              flags=re.S,
+          )
+          assert n2 == 1, f"Expected 1 g_amps table, got {n2}"
+
+          # Always log prepare success clearly for diagnostics
+          text = text.replace(
+              '// elish_log("cs35l41: all 8 amps prepared and protected\\n");',
+              'elish_log("cs35l41: all 4 dagu amps prepared and protected\\n");',
+          )
+          cs.write_text(text, encoding="utf-8")
+
+          inf = Path("repo/Sources/elish-audio/elish-audio.inf")
+          itxt = inf.read_text(encoding="utf-8")
+          itxt = re.sub(
+              r'DeviceDesc\s*=\s*".*"',
+              'DeviceDesc="Xiaomi Pad 5 Pro 12.4 Quad-Speaker Audio (dagu)"',
+              itxt,
+          )
+          inf.write_text(itxt, encoding="utf-8")
+          print("PATCH_AUDIO_OK")
+          PY
+
+      - name: Compile and Test-Sign dagu-audio ARM64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $kit = Get-ChildItem "$kits\bin" -Directory | Where-Object {
+            (Test-Path "$($_.FullName)\x86\inf2cat.exe") -and
+            (Test-Path "$($_.FullName)\x64\signtool.exe") -and
+            (Test-Path "$kits\Lib\$($_.Name)\km\arm64\ntoskrnl.lib")
+          } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$kit) { throw "Missing ARM64 WDK!" }
+          $env:PATH = "$($kit.FullName)\x64;$($kit.FullName)\x86;$env:PATH"
+
+          Push-Location "repo\Sources\elish-audio"
+          msbuild elish-audio.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:EnableInf2cat=false /p:ApiValidator_Enable=false /p:InfVerif_Enable=false /p:SignMode=Off /p:TargetPlatformVersion="$($kit.Name)" /m
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild audio failed!" }
+
+          $utcDate = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy")
+          $infContent = Get-Content "elish-audio.inf" -Raw
+          $infContent = $infContent -replace 'DriverVer\s*=.*', "DriverVer=$utcDate,1.1.0.1"
+          Set-Content -Path "elish-audio.inf" -Value $infContent -Encoding ASCII
+
+          $outDir = (Resolve-Path ".").Path + "\pkg"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item "ARM64\Release\elish-audio.sys" "$outDir\elish-audio.sys" -Force
+          Copy-Item "elish-audio.inf" "$outDir\elish-audio.inf" -Force
+
+          & "$($kit.FullName)\x86\inf2cat.exe" /driver:"$outDir" /os:10_RS5_ARM64
+          if ($LASTEXITCODE -ne 0) { throw "inf2cat audio failed!" }
+
+          $certName = "dagu-audio-ci-$env:GITHUB_RUN_ID"
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$certName" -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256
+          Export-Certificate -Cert $cert -FilePath "$outDir\DaguAudioCert.cer" -Force | Out-Null
+          signtool sign /v /fd SHA256 /n "$certName" "$outDir\elish-audio.sys"
+          if ($LASTEXITCODE -ne 0) { throw "signtool sys failed!" }
+          signtool sign /v /fd SHA256 /n "$certName" "$outDir\elish-audio.cat"
+          if ($LASTEXITCODE -ne 0) { throw "signtool cat failed!" }
+          Get-ChildItem "$outDir" | Format-Table Name, Length -AutoSize
+          Pop-Location
+
+      - name: Upload dagu-audio artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dagu-audio-v1-arm64
+          path: repo/Sources/elish-audio/pkg
+
+  build-dagu-bl:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Clone elish driver sources
+        run: git clone --depth=1 https://github.com/lgs3137/windows_oem_xiaomi_elish.git repo
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: '[17.0,18.0)'
+
+      - name: Patch elishbl for dagu safe brightness (no forced backlight kill on lock key)
+        shell: pwsh
+        run: |
+          python - << 'PY'
+          from pathlib import Path
+          import re
+
+          bl = Path("repo/Sources/elish-backlight/elishbl.c")
+          text = bl.read_text(encoding="utf-8")
+
+          # Add safe defaults in DEV_CTX: PwrKeyToggle=0, DisplayStateBlank=0
+          text, n1 = re.subn(
+              r"(LONG ponApid;)",
+              r"\1\n    ULONG pwrKeyToggle;\n    ULONG displayStateBlank;",
+              text,
+              count=1,
+          )
+          assert n1 == 1, f"Expected ponApid, got {n1}"
+
+          # Gate KtzPwrWorkItem behind pwrKeyToggle (default 0: never kill backlight on lock button)
+          text, n2 = re.subn(
+              r"(if \(!c->spb\) return;)",
+              r"\1\n    if (!c->pwrKeyToggle) return;",
+              text,
+              count=1,
+          )
+          assert n2 == 1, f"Expected KtzPwrWorkItem spb guard, got {n2}"
+
+          # Gate KtzDisplayState behind displayStateBlank (default 0: never kill KTZ_BL_EN)
+          text, n3 = re.subn(
+              r"(if \(len < sizeof\(ULONG\) \|\| !c->spb\) return STATUS_SUCCESS;)",
+              r"\1\n    if (!c->displayStateBlank) return STATUS_SUCCESS;",
+              text,
+              count=1,
+          )
+          assert n3 == 1, f"Expected KtzDisplayState guard, got {n3}"
+
+          # Read PwrKeyToggle and DisplayStateBlank from Device Parameters in KtzD0Entry
+          old_block = """        RtlInitUnicodeString(&n, L"MaxLevel");
+        if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want)) && want >= 1 && want <= KTZ_MAX_BRT) c->maxLevel = want;"""
+          new_block = old_block + """
+        RtlInitUnicodeString(&n, L"PwrKeyToggle");
+        if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want))) c->pwrKeyToggle = want ? 1u : 0u;
+        RtlInitUnicodeString(&n, L"DisplayStateBlank");
+        if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want))) c->displayStateBlank = want ? 1u : 0u;
+        KtzSaveDword(dev, L"KtzPwrKeyToggle", c->pwrKeyToggle);
+        KtzSaveDword(dev, L"KtzDisplayStateBlank", c->displayStateBlank);"""
+          assert old_block in text, "MaxLevel block not found"
+          text = text.replace(old_block, new_block, 1)
+
+          # Only start power-key polling timer when explicitly enabled (PwrKeyToggle=1)
+          old_timer = """    if (c->ponApid >= 0 && c->spmiObs && c->pwrTimer) {"""
+          new_timer = """    if (c->pwrKeyToggle && c->ponApid >= 0 && c->spmiObs && c->pwrTimer) {"""
+          assert old_timer in text, "pwrTimer check not found"
+          text = text.replace(old_timer, new_timer, 1)
+
+          bl.write_text(text, encoding="utf-8")
+
+          inf = Path("repo/Sources/elish-backlight/elishbl.inf")
+          itxt = inf.read_text(encoding="utf-8")
+          itxt = itxt.replace(
+              'HKR,,BootLevel,0x00010003,0xFFFFFFFF',
+              'HKR,,BootLevel,0x00010003,0xFFFFFFFF\nHKR,,PwrKeyToggle,0x00010003,0\nHKR,,DisplayStateBlank,0x00010003,0',
+          )
+          itxt = re.sub(
+              r'Desc\s*=\s*".*"',
+              'Desc = "Xiaomi Pad 5 Pro 12.4 Backlight (KTZ8866 dagu)"',
+              itxt,
+          )
+          inf.write_text(itxt, encoding="utf-8")
+          print("PATCH_BL_OK")
+          PY
+
+      - name: Compile and Test-Sign dagu-bl ARM64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $kit = Get-ChildItem "$kits\bin" -Directory | Where-Object {
+            (Test-Path "$($_.FullName)\x86\inf2cat.exe") -and
+            (Test-Path "$($_.FullName)\x64\signtool.exe") -and
+            (Test-Path "$kits\Lib\$($_.Name)\km\arm64\ntoskrnl.lib")
+          } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$kit) { throw "Missing ARM64 WDK!" }
+          $env:PATH = "$($kit.FullName)\x64;$($kit.FullName)\x86;$env:PATH"
+
+          Push-Location "repo\Sources\elish-backlight"
+          msbuild elishbl.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:EnableInf2cat=false /p:ApiValidator_Enable=false /p:InfVerif_Enable=false /p:SignMode=Off /p:TargetPlatformVersion="$($kit.Name)" /m
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild bl failed!" }
+
+          $utcDate = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy")
+          $infContent = Get-Content "elishbl.inf" -Raw
+          $infContent = $infContent -replace 'DriverVer\s*=.*', "DriverVer   = $utcDate,3.1.0.1"
+          Set-Content -Path "elishbl.inf" -Value $infContent -Encoding ASCII
+
+          $outDir = (Resolve-Path ".").Path + "\pkg"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item "ARM64\Release\elishbl.sys" "$outDir\elishbl.sys" -Force
+          Copy-Item "elishbl.inf" "$outDir\elishbl.inf" -Force
+
+          & "$($kit.FullName)\x86\inf2cat.exe" /driver:"$outDir" /os:10_RS5_ARM64
+          if ($LASTEXITCODE -ne 0) { throw "inf2cat bl failed!" }
+
+          $certName = "dagu-bl-ci-$env:GITHUB_RUN_ID"
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$certName" -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256
+          Export-Certificate -Cert $cert -FilePath "$outDir\DaguBlCert.cer" -Force | Out-Null
+          signtool sign /v /fd SHA256 /n "$certName" "$outDir\elishbl.sys"
+          if ($LASTEXITCODE -ne 0) { throw "signtool sys failed!" }
+          signtool sign /v /fd SHA256 /n "$certName" "$outDir\elishbl.cat"
+          if ($LASTEXITCODE -ne 0) { throw "signtool cat failed!" }
+          Get-ChildItem "$outDir" | Format-Table Name, Length -AutoSize
+          Pop-Location
+
+      - name: Upload dagu-bl artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dagu-bl-v1-arm64
+          path: repo/Sources/elish-backlight/pkg
+
+  build-dagu-rgpu:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Clone elish driver sources
+        run: git clone --depth=1 https://github.com/lgs3137/windows_oem_xiaomi_elish.git repo
+
+      - name: Setup MSBuild / VS2022 environment
+        uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: '[17.0,18.0)'
+
+      - name: Patch elish-rgpu for dagu (branding + read-only L81A DPU probe)
+        shell: pwsh
+        run: |
+          python - << 'PY'
+          from pathlib import Path
+          import re
+
+          c = Path("repo/Sources/elish-rgpu/elishgpu.c")
+          text = c.read_text(encoding="utf-8")
+
+          # Add read-only L81A DPU probe right before DxgkInitialize (zero writes!)
+          probe_fn = """
+          static VOID EgDpuReadOnlyProbe(VOID)
+          {
+              PHYSICAL_ADDRESS pa;
+              volatile UCHAR *ctl, *v0, *v1;
+              ULONG n, a0, a1;
+              pa.QuadPart = (LONGLONG)EG_DPU_CTL_PAGE_PA;
+              ctl = (volatile UCHAR *)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+              pa.QuadPart = (LONGLONG)EG_DPU_VIG0_PAGE_PA;
+              v0  = (volatile UCHAR *)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+              pa.QuadPart = (LONGLONG)EG_DPU_VIG1_PAGE_PA;
+              v1  = (volatile UCHAR *)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+              if (ctl && v0 && v1) {
+                  a0 = DPU_RD(v0, EG_SSPP_SRC0_ADDR);
+                  a1 = DPU_RD(v1, EG_SSPP_SRC0_ADDR);
+                  EgLog("dagu-dpu-probe: vig0/vig1 src0", ((ULONG64)a0 << 32) | a1);
+                  for (n = 0; n < 6; n++) {
+                      ULONG o = n * 0x200u;
+                      ULONG intf = DPU_RD(ctl, o + EG_CTL_INTF_ACTIVE);
+                      ULONG fetch = DPU_RD(ctl, o + EG_CTL_FETCH_ACTIVE);
+                      ULONG top = DPU_RD(ctl, o + EG_CTL_TOP);
+                      ULONG flush = DPU_RD(ctl, o + EG_CTL_FLUSH);
+                      if (intf || fetch || top) {
+                          EgLog("dagu-dpu-probe: active ctl", n);
+                          EgLog("dagu-dpu-probe:   intf/fetch", ((ULONG64)intf << 32) | fetch);
+                          EgLog("dagu-dpu-probe:   top/flush", ((ULONG64)top << 32) | flush);
+                      }
+                  }
+              } else {
+                  EgLog("dagu-dpu-probe: map failed", 0);
+              }
+              if (ctl) MmUnmapIoSpace((PVOID)ctl, PAGE_SIZE);
+              if (v0)  MmUnmapIoSpace((PVOID)v0, PAGE_SIZE);
+              if (v1)  MmUnmapIoSpace((PVOID)v1, PAGE_SIZE);
+          }
+          """
+
+          marker = "NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)"
+          assert marker in text, "DriverEntry marker not found"
+          text = text.replace(marker, probe_fn + "\n" + marker, 1)
+
+          call_marker = "    g_FbHz = EgReadRefreshHz(registry);"
+          assert call_marker in text, "EgReadRefreshHz call not found"
+          text = text.replace(
+              call_marker,
+              call_marker + "\n    EgDpuReadOnlyProbe();",
+              1,
+          )
+          c.write_text(text, encoding="utf-8")
+
+          inf = Path("repo/Sources/elish-rgpu/elishrgpu.inf")
+          itxt = inf.read_text(encoding="utf-8")
+          itxt = itxt.replace("Qualcomm Adreno 650 (elish)", "Qualcomm Adreno 650 (dagu)")
+          itxt = itxt.replace("$ARCH$", "arm64")
+          inf.write_text(itxt, encoding="utf-8")
+          print("PATCH_RGPU_OK")
+          PY
+
+      - name: Compile and Test-Sign dagu-rgpu ARM64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $kit = Get-ChildItem "$kits\bin" -Directory | Where-Object {
+            (Test-Path "$($_.FullName)\x86\inf2cat.exe") -and
+            (Test-Path "$($_.FullName)\x64\signtool.exe") -and
+            (Test-Path "$kits\Lib\$($_.Name)\km\arm64\ntoskrnl.lib")
+          } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$kit) { throw "Missing ARM64 WDK!" }
+          Write-Host "Using Windows Kits: $($kit.Name)"
+
+          $vsRoot = "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC"
+          if (!(Test-Path $vsRoot)) {
+            $vsRoot = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC"
+          }
+          $msvc = (Get-ChildItem $vsRoot -Directory | Sort-Object Name | Select-Object -Last 1).FullName
+          $bin = "$msvc\bin\Hostx64\arm64"
+          if (!(Test-Path "$bin\cl.exe")) { throw "Missing ARM64 cl.exe at $bin" }
+
+          $srcDir = (Resolve-Path "repo\Sources\elish-rgpu").Path
+          $out = "$srcDir\out"
+          $pkg = "$out\pkg"
+          New-Item -ItemType Directory -Force "$out\obj", $pkg | Out-Null
+
+          $inc = @(
+            "$kits\Include\$($kit.Name)\km",
+            "$kits\Include\$($kit.Name)\km\crt",
+            "$kits\Include\$($kit.Name)\shared"
+          )
+          $defs = @('_ARM64_', 'ARM64', '_WIN64', 'STD_CALL', 'CONDITION_HANDLING=1', 'NT_INST=0',
+            'WIN32=100', '_NT1X_=100', 'WINNT=1', '_WIN32_WINNT=0x0A00', 'WINVER=0x0A00',
+            'NTDDI_VERSION=0x0A000008', 'POOL_NX_OPTIN=1', '_USE_DECLSPECS_FOR_SAL=1',
+            'DXGKDDI_INTERFACE_VERSION=0x5023')
+          $clArgs = @('/nologo', '/c', '/kernel', '/Zi', '/W3', '/O2', '/Oy-', '/GS-', '/Gy', '/GF',
+            '/Zp8', '/Zc:wchar_t-', '/Zc:forScope', '/Zc:inline', '/fp:precise', '/Qspectre',
+            '/wd4146', '/wd4214', '/wd4201', '/wd4324', '/wd4996', '/wd4068', '/FS', "/Fd$out\elishgpu.pdb") +
+            ($defs | ForEach-Object { "/D$_" }) + ($inc | ForEach-Object { "/I$_" })
+
+          $obj = @()
+          foreach ($f in @('elishgpu.c', 'gpu_boot.c', 'gmu_fw.c', 'gmu_boot.c', 'gmu_hfi.c', 'gpu_smmu.c', 'gmu_run.c', 'gpu_cp.c')) {
+            $o1 = "$out\obj\" + [IO.Path]::GetFileNameWithoutExtension($f) + '.obj'
+            & "$bin\cl.exe" @clArgs "/Fo$o1" "$srcDir\$f"
+            if ($LASTEXITCODE -ne 0) { throw "cl failed on $f" }
+            $obj += $o1
+          }
+          $smcObj = "$out\obj\smc.obj"
+          & "$bin\armasm64.exe" -nologo "$srcDir\smc.asm" -o $smcObj
+          if ($LASTEXITCODE -ne 0) { throw "armasm64 failed on smc.asm" }
+          $obj += $smcObj
+
+          $lib = "$kits\Lib\$($kit.Name)\km\arm64"
+          & "$bin\link.exe" /nologo /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry /MACHINE:ARM64 `
+            /NODEFAULTLIB /INCREMENTAL:NO /RELEASE /OPT:REF /OPT:ICF /DEBUG `
+            /MERGE:_TEXT=.text /MERGE:_PAGE=PAGE /SECTION:INIT,d `
+            /IGNORE:4198,4010,4037,4039,4065,4070,4078,4087,4089,4221,4108,4088,4218,4235 `
+            "/LIBPATH:$lib" "/OUT:$pkg\elishrgpu.sys" "/PDB:$out\elishgpu.pdb" `
+            BufferOverflowFastFailK.lib ntoskrnl.lib hal.lib displib.lib ntstrsafe.lib libcntpr.lib @obj
+          if ($LASTEXITCODE -ne 0) { throw "link failed!" }
+
+          $utcDate = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy")
+          $infText = (Get-Content "$srcDir\elishrgpu.inf" -Raw) -replace 'DriverVer\s*=.*', "DriverVer   = $utcDate,0.4.0.1"
+          Set-Content -Path "$pkg\elishrgpu.inf" -Value $infText -Encoding ASCII
+
+          & "$($kit.FullName)\x86\inf2cat.exe" /driver:"$pkg" /os:10_GE_ARM64 /uselocaltime
+          if ($LASTEXITCODE -ne 0) { throw "inf2cat rgpu failed!" }
+
+          $certName = "dagu-rgpu-ci-$env:GITHUB_RUN_ID"
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$certName" -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256
+          Export-Certificate -Cert $cert -FilePath "$pkg\DaguRgpuCert.cer" -Force | Out-Null
+
+          $sign = "$($kit.FullName)\x64\signtool.exe"
+          & $sign sign /v /fd SHA256 /n "$certName" "$pkg\elishrgpu.sys"
+          if ($LASTEXITCODE -ne 0) { throw "signtool sys failed!" }
+          & $sign sign /v /fd SHA256 /n "$certName" "$pkg\elishrgpu.cat"
+          if ($LASTEXITCODE -ne 0) { throw "signtool cat failed!" }
+          Get-ChildItem "$pkg" | Format-Table Name, Length -AutoSize
+
+      - name: Upload dagu-rgpu artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dagu-rgpu-v1-arm64
+          path: repo/Sources/elish-rgpu/out/pkg
