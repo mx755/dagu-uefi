@@ -21,23 +21,22 @@ jobs:
         with:
           vs-version: '[17.0,18.0)'
 
-      - name: Write Nanosic 803 I2C KMDF HID Keyboard Driver (dagu v10)
+      - name: Write Nanosic 803 I2C KMDF HID Keyboard Driver (dagu v11)
         shell: pwsh
         run: |
           $code = @'
           /*
-           * dagu-keyboard.c - Xiaomi Pad 5 Pro 12.4 (dagu) Nanosic 803 I2C HID Keyboard/Mouse/Consumer Driver (v10)
+           * dagu-keyboard.c - Xiaomi Pad 5 Pro 12.4 (dagu) Nanosic 803 I2C HID Keyboard/Mouse/Consumer Driver (v11)
            * Author: CoolApk @牙酷9527 (https://github.com/mx755/dagu-uefi)
            * Bus: QUP0 SE2 GENI I2C (0x00988000), Slave: 0x4C, Root-enumerated ROOT\DAGU_KB
-           * v10 probe & fix:
-           *   - v9 got I2C msg0 ERR st=0x00000409 (M_CMD_DONE | M_CMD_FAILURE | M_GP_IRQ_1_NACK)
-           *   - Probes 5 wire modes (logging SE_GENI_M_GP_LENGTH 0x910 to distinguish ADDR_NACK vs DATA_NACK):
-           *       0: WRITE [0x4C] STOP_STRETCH + READ 68 @ 400kHz
-           *       1: WRITE [0x4C] normal STOP  + READ 68 @ 400kHz
-           *       2: WRITE [0x4C] STOP_STRETCH + READ 68 @ 100kHz
-           *       3: bare READ 68 @ 400kHz
-           *       4: bare READ 64 @ 400kHz
-           *   - Logs full d0..23 + tail64..67 + status46 + raw/error frames for exact on-wire truth.
+           * v11 fixes (builds on v10's verified no-repeat WRITE [0x4C] + STOP_STRETCH + READ 68 protocol):
+           *   - v10 proved 9/9 separate key-up frames arrived with irq83=1 (only caught on f=1!), and
+           *     after KEY#22 (idle/transient 0x409) IRQ-only polling missed further events.
+           *   - Hard-locks exact dagu-s-oss protocol (WRITE [0x4C] STOP_STRETCH + READ 68 @ 400kHz) — never falls back to bare READ-64.
+           *   - Adaptive polling matching Xiaomi nano_timer.c: immediate read on irq83==0 (4ms check),
+           *     10ms poll when active (key held or event within 5s), 20ms poll when idle (zero lost short pulses / key-ups).
+           *   - Never lets transient 0x409 ADDR_NACK silence the bus: capped backoff (25ms -> 100ms -> 250ms)
+           *     + auto GeniI2cInit() recovery on errStreak==20/60 + periodic STAT logs (10s).
            */
           #include <ntddk.h>
           #include <wdf.h>
@@ -149,12 +148,19 @@ jobs:
               ULONG heldSinceMs;
               ULONG lastReadMs;
               ULONG lastErrMs;
+              ULONG lastActMs;
+              ULONG lastStatMs;
+              ULONG readsOk;
+              ULONG readsErr;
+              ULONG keyEvents;
+              ULONG lastNt;
+              ULONG lastSt;
+              ULONG lastGp;
+              ULONG statLogs;
               ULONG vendorLogs;
               ULONG keyLogs;
               ULONG errLogs;
               ULONG rawLogs;
-              ULONG readMode;
-              BOOLEAN modeProbed;
               ULONG errStreak;
           } DEV_CTX, *PDEV_CTX;
           WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
@@ -427,44 +433,16 @@ jobs:
               return STATUS_IO_TIMEOUT;
           }
 
-          static NTSTATUS ExecReadMode(PDEV_CTX c, ULONG mode, UCHAR *rx, PULONG outLen, PULONG outSt, PULONG outGp)
+          static NTSTATUS GeniReadNanosic68(PDEV_CTX c, UCHAR *rx, PULONG outSt, PULONG outGp)
           {
-              ULONG len = (mode == 4u) ? 64u : NANO_READ_LEN;
-              NTSTATUS st = STATUS_SUCCESS;
-              if (outLen) *outLen = len;
+              NTSTATUS st;
+              RtlZeroMemory(rx, NANO_READ_LEN);
               if (outSt) *outSt = 0;
               if (outGp) *outGp = 0;
-              RtlZeroMemory(rx, NANO_READ_LEN);
-              SetI2cClk(c, (mode == 2u) ? TRUE : FALSE);
-              if (mode <= 2u) {
-                  BOOLEAN stretch = (mode != 1u);
-                  st = GeniWriteOne(c, NANOSIC_ADDR, NANOSIC_ADDR, stretch, outSt, outGp);
-                  if (!NT_SUCCESS(st)) return st;
-              }
-              st = GeniReadOnly(c, NANOSIC_ADDR, rx, len, outSt, outGp);
-              return st;
-          }
-
-          static VOID ProbeReadMode(PDEV_CTX c, UCHAR *rx)
-          {
-              ULONG m, st0 = 0, gp0 = 0, len = 0;
-              NTSTATUS st;
-              CHAR msg[220];
-              for (m = 0; m < 5u; m++) {
-                  st = ExecReadMode(c, m, rx, &len, &st0, &gp0);
-                  RtlStringCbPrintfA(msg, sizeof(msg),
-                      "PROBE mode=%lu len=%lu nt=%08X st=%08X gp=%lu d0..7=%02X %02X %02X %02X %02X %02X %02X %02X",
-                      m, len, (ULONG)st, st0, gp0,
-                      rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7]);
-                  DiagLog(msg);
-                  if (NT_SUCCESS(st)) {
-                      c->readMode = m;
-                      c->modeProbed = TRUE;
-                      SetI2cClk(c, (m == 2u) ? TRUE : FALSE);
-                      return;
-                  }
-              }
-              SetI2cClk(c, FALSE);
+              /* Exact dagu-s-oss Nanosic_i2c_read(): msg[0] WRITE [0x4C] STOP_STRETCH, msg[1] READ 68 + STOP */
+              st = GeniWriteOne(c, NANOSIC_ADDR, NANOSIC_ADDR, TRUE, outSt, outGp);
+              if (!NT_SUCCESS(st)) return st;
+              return GeniReadOnly(c, NANOSIC_ADDR, rx, NANO_READ_LEN, outSt, outGp);
           }
 
           static const UCHAR g_ReportDesc[] = {
@@ -572,7 +550,7 @@ jobs:
               case IOCTL_HID_GET_DEVICE_DESCRIPTOR: st = CopyOut(r, &g_HidDesc, sizeof(g_HidDesc)); break;
               case IOCTL_HID_GET_REPORT_DESCRIPTOR: st = CopyOut(r, g_ReportDesc, sizeof(g_ReportDesc)); break;
               case IOCTL_HID_GET_DEVICE_ATTRIBUTES: {
-                  HID_DEVICE_ATTRIBUTES a = { sizeof(a), 0x15D9, 0x00A3, 0x0004 };
+                  HID_DEVICE_ATTRIBUTES a = { sizeof(a), 0x15D9, 0x00A3, 0x0005 };
                   st = CopyOut(r, &a, sizeof(a)); break; }
               case IOCTL_HID_READ_REPORT: {
                   REP_SLOT slot;
@@ -659,6 +637,8 @@ jobs:
                           c->lastKbd = kr;
                           c->hasLastKbd = TRUE;
                           c->kbdHeld = IsKbdAnyHeld(&kr);
+                          c->keyEvents++;
+                          c->lastActMs = tNow;
                           if (c->kbdHeld) c->heldSinceMs = tNow;
                       }
                       pos += 9;
@@ -683,6 +663,8 @@ jobs:
                           c->lastCons = cr.usage;
                           c->hasLastCons = TRUE;
                           c->consHeld = (cr.usage != 0);
+                          c->keyEvents++;
+                          c->lastActMs = tNow;
                           if (c->consHeld) c->heldSinceMs = tNow;
                       }
                       pos += 5;
@@ -722,7 +704,7 @@ jobs:
               PDEV_CTX c = GetCtx(WdfTimerGetParentObject(t));
               UCHAR buf[NANO_READ_LEN];
               NTSTATUS st;
-              ULONG irq, delayMs = 2, nowMs, reads = 0;
+              ULONG irq, delayMs = 4, nowMs, reads = 0, pollInterval, backoff;
               BOOLEAN doRead = FALSE, forced = FALSE;
 
               if (!c->ownsHw || !c->polling) return;
@@ -742,75 +724,85 @@ jobs:
                       delayMs = 2000;
                       goto rearm;
                   }
+                  SetI2cClk(c, FALSE);
                   c->hwReady = TRUE;
                   c->errStreak = 0;
                   c->lastReadMs = NowMs();
-              }
-
-              if (!c->modeProbed) {
-                  ProbeReadMode(c, buf);
-                  if (!c->modeProbed) {
-                      c->errStreak++;
-                      delayMs = 500u;
-                      goto rearm;
-                  }
-                  if (buf[0] == 0x57 && buf[2] != 0) {
-                      ParseNanosicFrame(c, buf, (c->readMode == 4u) ? 64u : NANO_READ_LEN, ReadIrq83(c), FALSE);
-                  }
-                  c->lastReadMs = NowMs();
-                  delayMs = 2u;
-                  goto rearm;
+                  c->lastActMs = c->lastReadMs;
+                  c->lastStatMs = c->lastReadMs;
               }
 
               nowMs = NowMs();
               irq = ReadIrq83(c);
 
-              if (irq == 0) {
-                  if (c->errStreak == 0 || (ULONG)(nowMs - c->lastErrMs) >= (c->errStreak < 5 ? 50u : (c->errStreak < 20 ? 200u : 500u))) {
+              if (c->errStreak == 0) {
+                  pollInterval = (c->kbdHeld || c->consHeld || (ULONG)(nowMs - c->lastActMs) < 5000u) ? 10u : 20u;
+                  if (irq == 0) {
                       doRead = TRUE;
+                  } else if ((ULONG)(nowMs - c->lastReadMs) >= pollInterval) {
+                      doRead = TRUE;
+                      forced = TRUE;
                   }
-              } else if ((c->kbdHeld || c->consHeld) && (ULONG)(nowMs - c->lastReadMs) >= 120u) {
-                  doRead = TRUE;
-                  forced = TRUE;
+              } else {
+                  backoff = (c->errStreak < 5u) ? 25u : ((c->errStreak < 20u) ? 100u : 250u);
+                  if ((ULONG)(nowMs - c->lastErrMs) >= backoff) {
+                      doRead = TRUE;
+                      forced = (irq != 0);
+                  }
               }
 
               if (doRead) {
                   do {
-                      ULONG rlen = 0, st0 = 0, gp0 = 0;
-                      st = ExecReadMode(c, c->readMode, buf, &rlen, &st0, &gp0);
+                      ULONG st0 = 0, gp0 = 0;
+                      st = GeniReadNanosic68(c, buf, &st0, &gp0);
                       c->lastReadMs = NowMs();
+                      c->lastNt = (ULONG)st;
+                      c->lastSt = st0;
+                      c->lastGp = gp0;
                       if (NT_SUCCESS(st)) {
+                          c->readsOk++;
                           c->errStreak = 0;
                           if (buf[0] == 0x57 && buf[2] != 0) {
-                              ParseNanosicFrame(c, buf, rlen, irq, forced);
-                          } else if (c->rawLogs < 8) {
-                              CHAR msg[200];
-                              c->rawLogs++;
-                              RtlStringCbPrintfA(msg, sizeof(msg),
-                                  "RAW#%lu t=%lu irq=%lu f=%d d0..7=%02X %02X %02X %02X %02X %02X %02X %02X",
-                                  c->rawLogs, NowMs(), irq, forced ? 1 : 0,
-                                  buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
-                              DiagLog(msg);
+                              ParseNanosicFrame(c, buf, NANO_READ_LEN, irq, forced);
                           }
                           reads++;
                           forced = FALSE;
                           irq = ReadIrq83(c);
                       } else {
-                          if (c->errLogs < 6) {
-                              CHAR msg[128];
+                          c->readsErr++;
+                          if (c->errLogs < 8) {
+                              CHAR msg[140];
                               c->errLogs++;
-                              RtlStringCbPrintfA(msg, sizeof(msg), "ERR m=%lu nt=%08X st=%08X gp=%lu", c->readMode, (ULONG)st, st0, gp0);
+                              RtlStringCbPrintfA(msg, sizeof(msg), "ERR#%lu t=%lu irq=%lu nt=%08X st=%08X gp=%lu strk=%lu",
+                                  c->errLogs, NowMs(), irq, (ULONG)st, st0, gp0, c->errStreak + 1u);
                               DiagLog(msg);
                           }
-                          if (c->errStreak < 100) c->errStreak++;
+                          if (c->errStreak < 1000u) c->errStreak++;
                           c->lastErrMs = NowMs();
+                          if (c->errStreak == 20u || c->errStreak == 60u) {
+                              DiagLog("REINIT GENI SE2 after consecutive errors");
+                              GeniI2cInit(c);
+                              SetI2cClk(c, FALSE);
+                          }
                           break;
                       }
                   } while (irq == 0 && reads < 4u && c->polling);
-                  delayMs = 2u;
-              } else {
-                  delayMs = (c->errStreak >= 20) ? 50u : 2u;
               }
+
+              nowMs = NowMs();
+              if (c->statLogs < 12u && (ULONG)(nowMs - c->lastStatMs) >= 10000u) {
+                  CHAR msg[200];
+                  c->lastStatMs = nowMs;
+                  c->statLogs++;
+                  RtlStringCbPrintfA(msg, sizeof(msg),
+                      "STAT#%lu ok=%lu err=%lu ev=%lu strk=%lu irq=%lu s46=%lu held=%d gst=%08X last=%08X/%08X/gp%lu",
+                      c->statLogs, c->readsOk, c->readsErr, c->keyEvents, c->errStreak,
+                      ReadIrq83(c), ReadGpioIn(TLMM_SOUTH, 46), (c->kbdHeld || c->consHeld) ? 1 : 0,
+                      rd(c, GENI_STATUS), c->lastNt, c->lastSt, c->lastGp);
+                  DiagLog(msg);
+              }
+
+              delayMs = 4u;
 
           rearm:
               if (c->polling && c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(delayMs));
@@ -819,7 +811,7 @@ jobs:
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
           {
               WDF_DRIVER_CONFIG cfg;
-              DiagLog("DriverEntry (dagu Nanosic 803 v10 - 5-mode probe + GP_LENGTH)");
+              DiagLog("DriverEntry (dagu Nanosic 803 v11 - adaptive poll + WRITE 0x4C + READ 68)");
               WDF_DRIVER_CONFIG_INIT(&cfg, KbDeviceAdd);
               return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
           }
@@ -897,8 +889,10 @@ jobs:
               c->keyLogs = 0;
               c->errLogs = 0;
               c->rawLogs = 0;
-              c->readMode = 0;
-              c->modeProbed = FALSE;
+              c->statLogs = 0;
+              c->readsOk = 0;
+              c->readsErr = 0;
+              c->keyEvents = 0;
               c->polling = TRUE;
               if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(2500));
               return STATUS_SUCCESS;
@@ -935,13 +929,13 @@ jobs:
 
           $utcDate = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy")
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', "DriverVer   = $utcDate,1.0.1.10"
+          $infContent = $infContent -replace 'DriverVer\s*=.*', "DriverVer   = $utcDate,1.0.1.11"
           $infContent = $infContent -replace 'CatalogFile\s*=.*', 'CatalogFile = dagu-kb.cat'
           $infContent = $infContent -replace 'elish-touch\.sys', 'dagu-kb.sys'
           $infContent = $infContent -replace '"elish-touch"', '"dagu-kb"'
           $infContent = $infContent -replace '\belish-touch\b', 'dagu-kb'
           $infContent = $infContent -replace 'ACPI\\QCOM250F', 'ROOT\DAGU_KB'
-          $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Magnetic Keyboard (Nanosic 803 v10)"'
+          $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Magnetic Keyboard (Nanosic 803 v11)"'
           Set-Content -Path "dagu-keyboard.inf" -Value $infContent -Encoding ASCII
 
           $outDir = (Resolve-Path ".").Path + "\pkg"
