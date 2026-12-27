@@ -21,22 +21,23 @@ jobs:
         with:
           vs-version: '[17.0,18.0)'
 
-      - name: Write Nanosic 803 I2C KMDF HID Keyboard Driver (dagu v11)
+      - name: Write Nanosic 803 I2C KMDF HID Keyboard Driver (dagu v12)
         shell: pwsh
         run: |
           $code = @'
           /*
-           * dagu-keyboard.c - Xiaomi Pad 5 Pro 12.4 (dagu) Nanosic 803 I2C HID Keyboard/Mouse/Consumer Driver (v11)
+           * dagu-keyboard.c - Xiaomi Pad 5 Pro 12.4 (dagu) Nanosic 803 I2C HID Keyboard Driver (v12 + Hall Lid)
            * Author: CoolApk @牙酷9527 (https://github.com/mx755/dagu-uefi)
            * Bus: QUP0 SE2 GENI I2C (0x00988000), Slave: 0x4C, Root-enumerated ROOT\DAGU_KB
-           * v11 fixes (builds on v10's verified no-repeat WRITE [0x4C] + STOP_STRETCH + READ 68 protocol):
-           *   - v10 proved 9/9 separate key-up frames arrived with irq83=1 (only caught on f=1!), and
-           *     after KEY#22 (idle/transient 0x409) IRQ-only polling missed further events.
-           *   - Hard-locks exact dagu-s-oss protocol (WRITE [0x4C] STOP_STRETCH + READ 68 @ 400kHz) — never falls back to bare READ-64.
-           *   - Adaptive polling matching Xiaomi nano_timer.c: immediate read on irq83==0 (4ms check),
-           *     10ms poll when active (key held or event within 5s), 20ms poll when idle (zero lost short pulses / key-ups).
-           *   - Never lets transient 0x409 ADDR_NACK silence the bus: capped backoff (25ms -> 100ms -> 250ms)
-           *     + auto GeniI2cInit() recovery on errStreak==20/60 + periodic STAT logs (10s).
+           * v12 adds read-only Hall sensor monitoring for close-cover screen-off / open-cover wake:
+           *   - Maps TLMM_NORTH GPIO 110 (hall_n_pin) & GPIO 121 (hall_s_pin) read-only (never alters cfg!)
+           *   - Also watches Nanosic 0x23 (source=0x38, obj=0x80, cmd=0xA2) payload bytes p[5..9]
+           *   - Publishes Hall110, Hall121, HallA2, LidClosed to HKLM\SYSTEM\CurrentControlSet\Services\dagu-kb\Parameters
+           *     only on change (for instant zero-CPU RegNotifyChangeKeyValue watcher -> dagu-bl-v4 SET_POWER 0/1).
+           *   - Registry config (read once/sec):
+           *       LidMode       : 0 = observe only (default), 1 = block keyboard & send release-all while closed
+           *       HallMask      : bit0 = GPIO110, bit1 = GPIO121 (default 0 until polarity verified live)
+           *       HallActiveLow : 1 = closed when LOW (default 1), 0 = closed when HIGH
            */
           #include <ntddk.h>
           #include <wdf.h>
@@ -128,6 +129,8 @@ jobs:
           typedef struct _DEV_CTX {
               PUCHAR se;
               PUCHAR p83;
+              PUCHAR p110;
+              PUCHAR p121;
               BOOLEAN ownsHw;
               BOOLEAN hwReady;
               volatile BOOLEAN polling;
@@ -150,6 +153,7 @@ jobs:
               ULONG lastErrMs;
               ULONG lastActMs;
               ULONG lastStatMs;
+              ULONG lastCfgMs;
               ULONG readsOk;
               ULONG readsErr;
               ULONG keyEvents;
@@ -161,6 +165,15 @@ jobs:
               ULONG keyLogs;
               ULONG errLogs;
               ULONG rawLogs;
+              ULONG hallLogs;
+              ULONG lastH110;
+              ULONG lastH121;
+              ULONG lastA2;
+              BOOLEAN hallInit;
+              ULONG lidMode;
+              ULONG hallMask;
+              ULONG hallActiveLow;
+              ULONG lidClosed;
               ULONG errStreak;
           } DEV_CTX, *PDEV_CTX;
           WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
@@ -172,6 +185,7 @@ jobs:
           EVT_WDF_DEVICE_RELEASE_HARDWARE KbRelease;
           EVT_WDF_TIMER KbPoll;
           EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL KbIoctl;
+          static VOID SendReleaseAll(PDEV_CTX c);
 
           static __forceinline ULONG rd(PDEV_CTX c, ULONG o) { return READ_REGISTER_ULONG((volatile ULONG *)(c->se + o)); }
           static __forceinline VOID wr(PDEV_CTX c, ULONG o, ULONG v) { WRITE_REGISTER_ULONG((volatile ULONG *)(c->se + o), v); }
@@ -229,6 +243,94 @@ jobs:
           {
               if (!c->p83) return 1u;
               return READ_REGISTER_ULONG((volatile ULONG *)(c->p83 + 4)) & 1u;
+          }
+
+          static VOID SaveParamDword(PCWSTR name, ULONG val)
+          {
+              WDFKEY k = NULL;
+              UNICODE_STRING un;
+              if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+              if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
+                  RtlInitUnicodeString(&un, name);
+                  WdfRegistryAssignULong(k, &un, val);
+                  WdfRegistryClose(k);
+              }
+          }
+
+          static ULONG ReadParamDword(PCWSTR name, ULONG defVal)
+          {
+              WDFKEY k = NULL;
+              UNICODE_STRING un;
+              ULONG v = defVal;
+              if (KeGetCurrentIrql() != PASSIVE_LEVEL) return defVal;
+              if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
+                  RtlInitUnicodeString(&un, name);
+                  if (!NT_SUCCESS(WdfRegistryQueryULong(k, &un, &v))) v = defVal;
+                  WdfRegistryClose(k);
+              }
+              return v;
+          }
+
+          static ULONG ComputeLidClosed(PDEV_CTX c, ULONG h110, ULONG h121)
+          {
+              ULONG closed = 0;
+              if (c->hallMask & 1u) {
+                  if (c->hallActiveLow ? (h110 == 0u) : (h110 != 0u)) closed = 1u;
+              }
+              if (c->hallMask & 2u) {
+                  if (c->hallActiveLow ? (h121 == 0u) : (h121 != 0u)) closed = 1u;
+              }
+              return closed;
+          }
+
+          static VOID CheckHallState(PDEV_CTX c, ULONG nowMs, BOOLEAN forceLog)
+          {
+              ULONG h110 = c->p110 ? (READ_REGISTER_ULONG((volatile ULONG *)(c->p110 + 4)) & 1u) : 0xFFu;
+              ULONG h121 = c->p121 ? (READ_REGISTER_ULONG((volatile ULONG *)(c->p121 + 4)) & 1u) : 0xFFu;
+              ULONG newClosed;
+              CHAR msg[180];
+
+              if (!c->hallInit || h110 != c->lastH110 || h121 != c->lastH121 || forceLog) {
+                  if (!c->hallInit) {
+                      ULONG cfg110 = c->p110 ? READ_REGISTER_ULONG((volatile ULONG *)c->p110) : 0xFFFFFFFFu;
+                      ULONG cfg121 = c->p121 ? READ_REGISTER_ULONG((volatile ULONG *)c->p121) : 0xFFFFFFFFu;
+                      SaveParamDword(L"Hall110Cfg", cfg110);
+                      SaveParamDword(L"Hall121Cfg", cfg121);
+                      RtlStringCbPrintfA(msg, sizeof(msg), "HALL_INIT g110=%lu(cfg=%08X) g121=%lu(cfg=%08X)",
+                          h110, cfg110, h121, cfg121);
+                      DiagLog(msg);
+                  } else if (c->hallLogs < 32u) {
+                      c->hallLogs++;
+                      RtlStringCbPrintfA(msg, sizeof(msg), "HALL#%lu t=%lu g110=%lu g121=%lu a2=%08X mode=%lu mask=%lu",
+                          c->hallLogs, nowMs, h110, h121, c->lastA2, c->lidMode, c->hallMask);
+                      DiagLog(msg);
+                  }
+                  c->lastH110 = h110;
+                  c->lastH121 = h121;
+                  c->hallInit = TRUE;
+                  SaveParamDword(L"Hall110", h110);
+                  SaveParamDword(L"Hall121", h121);
+                  SaveParamDword(L"HallTick", nowMs);
+              }
+
+              if ((ULONG)(nowMs - c->lastCfgMs) >= 1000u) {
+                  c->lastCfgMs = nowMs;
+                  c->lidMode = ReadParamDword(L"LidMode", c->lidMode);
+                  c->hallMask = ReadParamDword(L"HallMask", c->hallMask);
+                  c->hallActiveLow = ReadParamDword(L"HallActiveLow", c->hallActiveLow);
+              }
+
+              newClosed = (c->hallMask != 0u) ? ComputeLidClosed(c, h110, h121) : 0u;
+              if (newClosed != c->lidClosed) {
+                  c->lidClosed = newClosed;
+                  SaveParamDword(L"LidClosed", newClosed);
+                  RtlStringCbPrintfA(msg, sizeof(msg), "LID_STATE closed=%lu g110=%lu g121=%lu mode=%lu",
+                      newClosed, h110, h121, c->lidMode);
+                  DiagLog(msg);
+                  if (newClosed && c->lidMode == 1u) {
+                      SendReleaseAll(c);
+                  }
+              }
           }
 
           static VOID GeniPacking8(PDEV_CTX c)
@@ -310,8 +412,12 @@ jobs:
                   WRITE_REGISTER_ULONG((volatile ULONG *)c->p83, 3u);
               }
 
-              RtlStringCbPrintfA(msg, sizeof(msg), "pins: irq83=%lu status46=%lu p83=%d",
-                  ReadIrq83(c), ReadGpioIn(TLMM_SOUTH, 46), c->p83 ? 1 : 0);
+              /* Map Hall sensors GPIO 110 & 121 (TLMM_NORTH) strictly read-only */
+              if (!c->p110) c->p110 = MapPhys(TLMM_NORTH + 0x1000ull * 110u, 0x1000);
+              if (!c->p121) c->p121 = MapPhys(TLMM_NORTH + 0x1000ull * 121u, 0x1000);
+
+              RtlStringCbPrintfA(msg, sizeof(msg), "pins: irq83=%lu status46=%lu p83=%d p110=%d p121=%d",
+                  ReadIrq83(c), ReadGpioIn(TLMM_SOUTH, 46), c->p83 ? 1 : 0, c->p110 ? 1 : 0, c->p121 ? 1 : 0);
               DiagLog(msg);
               return c->p83 ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
           }
@@ -550,7 +656,7 @@ jobs:
               case IOCTL_HID_GET_DEVICE_DESCRIPTOR: st = CopyOut(r, &g_HidDesc, sizeof(g_HidDesc)); break;
               case IOCTL_HID_GET_REPORT_DESCRIPTOR: st = CopyOut(r, g_ReportDesc, sizeof(g_ReportDesc)); break;
               case IOCTL_HID_GET_DEVICE_ATTRIBUTES: {
-                  HID_DEVICE_ATTRIBUTES a = { sizeof(a), 0x15D9, 0x00A3, 0x0005 };
+                  HID_DEVICE_ATTRIBUTES a = { sizeof(a), 0x15D9, 0x00A3, 0x0006 };
                   st = CopyOut(r, &a, sizeof(a)); break; }
               case IOCTL_HID_READ_REPORT: {
                   REP_SLOT slot;
@@ -633,10 +739,12 @@ jobs:
                           DiagLog(msg);
                       }
                       if (changed) {
-                          QueueOrSendHidReport(c, &kr, sizeof(kr));
+                          if (!(c->lidMode == 1u && c->lidClosed)) {
+                              QueueOrSendHidReport(c, &kr, sizeof(kr));
+                          }
                           c->lastKbd = kr;
                           c->hasLastKbd = TRUE;
-                          c->kbdHeld = IsKbdAnyHeld(&kr);
+                          c->kbdHeld = (c->lidMode == 1u && c->lidClosed) ? FALSE : IsKbdAnyHeld(&kr);
                           c->keyEvents++;
                           c->lastActMs = tNow;
                           if (c->kbdHeld) c->heldSinceMs = tNow;
@@ -659,10 +767,12 @@ jobs:
                           DiagLog(msg);
                       }
                       if (changed) {
-                          QueueOrSendHidReport(c, &cr, sizeof(cr));
+                          if (!(c->lidMode == 1u && c->lidClosed)) {
+                              QueueOrSendHidReport(c, &cr, sizeof(cr));
+                          }
                           c->lastCons = cr.usage;
                           c->hasLastCons = TRUE;
-                          c->consHeld = (cr.usage != 0);
+                          c->consHeld = (c->lidMode == 1u && c->lidClosed) ? FALSE : (cr.usage != 0);
                           c->keyEvents++;
                           c->lastActMs = tNow;
                           if (c->consHeld) c->heldSinceMs = tNow;
@@ -682,6 +792,22 @@ jobs:
                   } else if (type == 0x22 && pos + 16 <= len) {
                       pos += 16;
                   } else if (type == 0x23 && pos + 32 <= len) {
+                      ULONG a2pack = ((ULONG)buf[pos + 5] << 24) | ((ULONG)buf[pos + 6] << 16) |
+                                     ((ULONG)buf[pos + 7] << 8)  | ((ULONG)buf[pos + 8]);
+                      if (buf[pos + 4] == 0xA2 && a2pack != c->lastA2) {
+                          c->lastA2 = a2pack;
+                          SaveParamDword(L"HallA2", a2pack);
+                          if (c->hallLogs < 32u) {
+                              CHAR msg[200];
+                              c->hallLogs++;
+                              RtlStringCbPrintfA(msg, sizeof(msg),
+                                  "HALL_A2#%lu t=%lu g110=%lu g121=%lu p2..9=%02X %02X %02X %02X %02X %02X %02X %02X",
+                                  c->hallLogs, tNow, c->lastH110, c->lastH121,
+                                  buf[pos+2], buf[pos+3], buf[pos+4], buf[pos+5],
+                                  buf[pos+6], buf[pos+7], buf[pos+8], buf[pos+9]);
+                              DiagLog(msg);
+                          }
+                      }
                       if (c->vendorLogs < MAX_VENDOR_LOGS) {
                           CHAR msg[220];
                           c->vendorLogs++;
@@ -730,9 +856,16 @@ jobs:
                   c->lastReadMs = NowMs();
                   c->lastActMs = c->lastReadMs;
                   c->lastStatMs = c->lastReadMs;
+                  c->lastCfgMs = c->lastReadMs;
+                  c->lidMode = ReadParamDword(L"LidMode", 0u);
+                  c->hallMask = ReadParamDword(L"HallMask", 0u);
+                  c->hallActiveLow = ReadParamDword(L"HallActiveLow", 1u);
+                  SaveParamDword(L"LidClosed", 0u);
+                  CheckHallState(c, c->lastReadMs, TRUE);
               }
 
               nowMs = NowMs();
+              CheckHallState(c, nowMs, FALSE);
               irq = ReadIrq83(c);
 
               if (c->errStreak == 0) {
@@ -779,7 +912,7 @@ jobs:
                           }
                           if (c->errStreak < 1000u) c->errStreak++;
                           c->lastErrMs = NowMs();
-                          if (c->errStreak == 20u || c->errStreak == 60u) {
+                          if (c->errStreak == 25u || c->errStreak == 75u) {
                               DiagLog("REINIT GENI SE2 after consecutive errors");
                               GeniI2cInit(c);
                               SetI2cClk(c, FALSE);
@@ -811,7 +944,7 @@ jobs:
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
           {
               WDF_DRIVER_CONFIG cfg;
-              DiagLog("DriverEntry (dagu Nanosic 803 v11 - adaptive poll + WRITE 0x4C + READ 68)");
+              DiagLog("DriverEntry (dagu Nanosic 803 v12 - adaptive poll + Hall Lid)");
               WDF_DRIVER_CONFIG_INIT(&cfg, KbDeviceAdd);
               return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
           }
@@ -860,6 +993,8 @@ jobs:
               if (c->poll) WdfTimerStop(c->poll, TRUE);
               SendReleaseAll(c);
               if (c->p83) { MmUnmapIoSpace(c->p83, 0x1000); c->p83 = NULL; }
+              if (c->p110) { MmUnmapIoSpace(c->p110, 0x1000); c->p110 = NULL; }
+              if (c->p121) { MmUnmapIoSpace(c->p121, 0x1000); c->p121 = NULL; }
               if (c->se) { MmUnmapIoSpace(c->se, 0x4000); c->se = NULL; }
               if (c->ownsHw) {
                   c->ownsHw = FALSE;
@@ -889,6 +1024,10 @@ jobs:
               c->keyLogs = 0;
               c->errLogs = 0;
               c->rawLogs = 0;
+              c->hallLogs = 0;
+              c->hallInit = FALSE;
+              c->lastA2 = 0;
+              c->lidClosed = 0;
               c->statLogs = 0;
               c->readsOk = 0;
               c->readsErr = 0;
@@ -929,13 +1068,13 @@ jobs:
 
           $utcDate = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy")
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', "DriverVer   = $utcDate,1.0.1.11"
+          $infContent = $infContent -replace 'DriverVer\s*=.*', "DriverVer   = $utcDate,1.0.1.12"
           $infContent = $infContent -replace 'CatalogFile\s*=.*', 'CatalogFile = dagu-kb.cat'
           $infContent = $infContent -replace 'elish-touch\.sys', 'dagu-kb.sys'
           $infContent = $infContent -replace '"elish-touch"', '"dagu-kb"'
           $infContent = $infContent -replace '\belish-touch\b', 'dagu-kb'
           $infContent = $infContent -replace 'ACPI\\QCOM250F', 'ROOT\DAGU_KB'
-          $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Magnetic Keyboard (Nanosic 803 v11)"'
+          $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Magnetic Keyboard (Nanosic 803 v12)"'
           Set-Content -Path "dagu-keyboard.inf" -Value $infContent -Encoding ASCII
 
           $outDir = (Resolve-Path ".").Path + "\pkg"
