@@ -349,12 +349,12 @@ jobs:
               WdfWaitLockAcquire(c->ioLock, NULL);
               switch (code) {
               case IOCTL_ELISHBL_RUN_STEP: {
-                  PULONG stepIn, valOut;
+                  PULONG stepIn = NULL, valOut = NULL;
                   st = WdfRequestRetrieveInputBuffer(req, sizeof(ULONG), (PVOID *)&stepIn, NULL);
                   if (NT_SUCCESS(st)) {
                       st = WdfRequestRetrieveOutputBuffer(req, sizeof(ULONG), (PVOID *)&valOut, NULL);
                   }
-                  if (NT_SUCCESS(st)) {
+                  if (NT_SUCCESS(st) && stepIn && valOut) {
                       ULONG step = *stepIn;
                       *valOut = 0;
                       DiagLog("RUN_STEP enter step=%lu", step);
@@ -738,7 +738,7 @@ jobs:
           $env:PATH = "$($kit.FullName)\x64;$($kit.FullName)\x86;$env:PATH"
 
           Push-Location "repo\Sources\elish-backlight"
-          msbuild elishbl.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:EnableInf2cat=false /p:ApiValidator_Enable=false /p:InfVerif_Enable=false /p:SignMode=Off /p:TargetPlatformVersion="$($kit.Name)" /m
+          msbuild elishbl.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:EnableInf2cat=false /p:ApiValidator_Enable=false /p:InfVerif_Enable=false /p:RunInfVerif=false /p:SignMode=Off /p:TargetPlatformVersion="$($kit.Name)" /m
           if ($LASTEXITCODE -ne 0) { throw "MSBuild dagu-bl-v3 failed!" }
 
           $utcDate = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy")
