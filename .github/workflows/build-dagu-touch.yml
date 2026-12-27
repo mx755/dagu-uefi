@@ -21,16 +21,18 @@ jobs:
         with:
           vs-version: '[17.0,18.0)'
 
-      - name: Write Himax HX83121A SPI KMDF HID Touch Driver (dagu v13)
+      - name: Write Himax HX83121A SPI KMDF HID Touch Driver (dagu v14)
         shell: pwsh
         run: |
           $code = @'
           /*
-           * dagu-touch.c - Xiaomi Pad 5 Pro 12.4 (dagu) Himax HX83121A SPI HID Multi-Touch Driver (v13 FINAL)
+           * dagu-touch.c - Xiaomi Pad 5 Pro 12.4 (dagu) Himax HX83121A SPI HID Multi-Touch Driver (v14)
+           * Author: CoolApk @牙酷9527 (https://github.com/mx755/dagu-uefi)
            * Verified panel resolution: 1600x2560, HX83121A native ratio: 8x (LX=12799, LY=20479)
            * Bus: QUP0 SE4 GENI SPI (0x00990000, ACPI\QCOM250F), SPI_MODE_3 (CPOL=BIT(2)=4, CPHA=BIT(0)=1)
            * Clocks: GCC 0x00152008 bits 6,7,8,9,14 (m_ahb, s_ahb, core, core_2x, s4_clk), CBCR 0x001174CC
            * Panel: L81A 1600x2560, 10-point multi-touch, on-chip flash (TOUCH_VER B9)
+           * v14 fixes: clean D3->D0 wake re-init, clear stuck contacts on D0Exit, streamlined boot/wake diag log, dynamic DriverVer
            */
           #include <ntddk.h>
           #include <wdf.h>
@@ -145,10 +147,8 @@ jobs:
               UCHAR down[MAX_CONTACTS];
               USHORT lx[MAX_CONTACTS];
               USHORT ly[MAX_CONTACTS];
-              ULONG diagCount;
+              BOOLEAN needChipInit;
               ULONG emptyWhileDown;
-              ULONG evLogs;
-              BOOLEAN wasDown;
               BOOLEAN touchLogged;
               BOOLEAN upLogged;
           } DEV_CTX, *PDEV_CTX;
@@ -183,7 +183,7 @@ jobs:
               InitializeObjectAttributes(&oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
               if (NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL,
                                           FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF,
-                                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH, NULL, 0))) {
+                                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0))) {
                   ZwWriteFile(h, NULL, NULL, NULL, &io, buf, (ULONG)len, NULL, NULL);
                   ZwClose(h);
               }
@@ -194,9 +194,7 @@ jobs:
               PUCHAR vote = MapPhys(GCC_VOTE_PAGE, 0x1000);
               PUCHAR qup0 = MapPhys(GCC_QUP0_PAGE, 0x1000);
               PUCHAR core = MapPhys(GCC_CORE_PAGE, 0x1000);
-              ULONG v1, cbS4, rcgCmd, rcgCfg, rcgDfs, cbCore, cbCore2x, t;
-              ULONG gCtl[4] = { 0 }, g100Ctl = 0, g100Io = 0, i;
-              CHAR msg[240];
+              ULONG v1, cbS4, rcgDfs, cbCore, cbCore2x, t, i;
               NTSTATUS st = STATUS_SUCCESS;
 
               if (!vote || !qup0 || !core) {
@@ -207,48 +205,26 @@ jobs:
                   return STATUS_INSUFFICIENT_RESOURCES;
               }
 
-              v1       = READ_REGISTER_ULONG((volatile ULONG *)(vote + GCC_VOTE1_OFF));
-              cbS4     = READ_REGISTER_ULONG((volatile ULONG *)(qup0 + GCC_S4_CBCR_OFF));
-              rcgCmd   = READ_REGISTER_ULONG((volatile ULONG *)(qup0 + GCC_S4_CMD_RCGR_OFF));
-              rcgCfg   = READ_REGISTER_ULONG((volatile ULONG *)(qup0 + GCC_S4_CFG_RCGR_OFF));
-              rcgDfs   = READ_REGISTER_ULONG((volatile ULONG *)(qup0 + GCC_S4_DFS_OFF));
-              cbCore   = READ_REGISTER_ULONG((volatile ULONG *)(core + GCC_CORE_CBCR_OFF));
-              cbCore2x = READ_REGISTER_ULONG((volatile ULONG *)(core + GCC_CORE2X_CBCR_OFF));
+              v1     = READ_REGISTER_ULONG((volatile ULONG *)(vote + GCC_VOTE1_OFF));
+              rcgDfs = READ_REGISTER_ULONG((volatile ULONG *)(qup0 + GCC_S4_DFS_OFF));
 
-              RtlStringCbPrintfA(msg, sizeof(msg),
-                  "clks BEFORE: vote1=%08X s4_cbcr=%08X rcg=%08X/%08X dfs=%08X core=%08X/%08X",
-                  v1, cbS4, rcgCmd, rcgCfg, rcgDfs, cbCore, cbCore2x);
-              DiagLog(msg);
-
-              /* Check TLMM_NORTH GPIO 8..11 (qup4 SPI) and GPIO 100 (rst-gpio) */
+              /* Ensure TLMM_NORTH GPIO 8..11 are muxed to func=1 (qup4 SPI) */
               for (i = 0; i < 4; i++) {
                   PUCHAR p = MapPhys(TLMM_NORTH_BASE + 0x1000ull * (8u + i), 0x1000);
                   if (p) {
-                      gCtl[i] = READ_REGISTER_ULONG((volatile ULONG *)p);
-                      if (((gCtl[i] >> 2) & 0xFu) != 1u) {
-                          /* Switch mux to func=1 (qup4) while preserving drive/pull */
-                          WRITE_REGISTER_ULONG((volatile ULONG *)p, (gCtl[i] & ~0x3Cu) | (1u << 2));
+                      ULONG ctl = READ_REGISTER_ULONG((volatile ULONG *)p);
+                      if (((ctl >> 2) & 0xFu) != 1u) {
+                          WRITE_REGISTER_ULONG((volatile ULONG *)p, (ctl & ~0x3Cu) | (1u << 2));
                       }
                       MmUnmapIoSpace(p, 0x1000);
                   }
               }
-              {
-                  PUCHAR p100 = MapPhys(TLMM_NORTH_BASE + 0x1000ull * 100u, 0x1000);
-                  if (p100) {
-                      g100Ctl = READ_REGISTER_ULONG((volatile ULONG *)p100);
-                      g100Io  = READ_REGISTER_ULONG((volatile ULONG *)(p100 + 4));
-                      MmUnmapIoSpace(p100, 0x1000);
-                  }
-              }
-              RtlStringCbPrintfA(msg, sizeof(msg),
-                  "gpio8..11=%08X %08X %08X %08X rst100=%08X/%08X",
-                  gCtl[0], gCtl[1], gCtl[2], gCtl[3], g100Ctl, g100Io);
-              DiagLog(msg);
 
               /* Explicitly vote QUP0 m_ahb, s_ahb, core, core_2x, and s4_clk ON */
               WRITE_REGISTER_ULONG((volatile ULONG *)(vote + GCC_VOTE1_OFF), v1 | GCC_QUP0_SE4_VOTE_MASK);
               KeMemoryBarrier();
 
+              cbS4 = cbCore = cbCore2x = 0x80000000u;
               for (t = 0; t < 2000; t++) {
                   cbS4     = READ_REGISTER_ULONG((volatile ULONG *)(qup0 + GCC_S4_CBCR_OFF));
                   cbCore   = READ_REGISTER_ULONG((volatile ULONG *)(core + GCC_CORE_CBCR_OFF));
@@ -269,20 +245,12 @@ jobs:
                   }
               }
 
-              v1     = READ_REGISTER_ULONG((volatile ULONG *)(vote + GCC_VOTE1_OFF));
-              rcgCmd = READ_REGISTER_ULONG((volatile ULONG *)(qup0 + GCC_S4_CMD_RCGR_OFF));
-              rcgCfg = READ_REGISTER_ULONG((volatile ULONG *)(qup0 + GCC_S4_CFG_RCGR_OFF));
-              RtlStringCbPrintfA(msg, sizeof(msg),
-                  "clks AFTER:  vote1=%08X s4_cbcr=%08X rcg=%08X/%08X core=%08X/%08X",
-                  v1, cbS4, rcgCmd, rcgCfg, cbCore, cbCore2x);
-              DiagLog(msg);
-
               MmUnmapIoSpace(vote, 0x1000);
               MmUnmapIoSpace(qup0, 0x1000);
               MmUnmapIoSpace(core, 0x1000);
 
               if ((cbS4 & 0x80000000u) != 0) {
-                  DiagLog("ABORT GeniInit: s4_clk still halted (CLK_OFF=1), refusing MMIO!");
+                  DiagLog("ABORT GeniInit: s4_clk still halted (CLK_OFF=1)");
                   st = STATUS_DEVICE_NOT_READY;
               }
               return st;
@@ -306,19 +274,20 @@ jobs:
           static NTSTATUS GeniInit(PDEV_CTX c)
           {
               NTSTATUS cst;
-              ULONG fw, proto, hw0, gst;
-              CHAR msg[160];
+              ULONG fw, proto, gst;
+              CHAR msg[128];
 
               cst = EnableQup0Se4ClocksAndPins();
               if (!NT_SUCCESS(cst)) return cst;
 
               fw = rd(c, GENI_FW_REVISION_RO);
               proto = (fw >> 8) & 0xFF;
-              hw0 = rd(c, SE_HW_PARAM_0);
               gst = rd(c, GENI_STATUS);
-              RtlStringCbPrintfA(msg, sizeof(msg), "GeniInit fw=%08X proto=%lu hw0=%08X st=%08X", fw, proto, hw0, gst);
-              DiagLog(msg);
-              if (proto != 1) return STATUS_DEVICE_CONFIGURATION_ERROR;
+              if (proto != 1) {
+                  RtlStringCbPrintfA(msg, sizeof(msg), "GeniInit unexpected proto=%lu fw=%08X", proto, fw);
+                  DiagLog(msg);
+                  return STATUS_DEVICE_CONFIGURATION_ERROR;
+              }
 
               if (gst & 1u) {
                   wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 1);
@@ -328,9 +297,7 @@ jobs:
               wr(c, GENI_CGC_CTRL, rd(c, GENI_CGC_CTRL) | 0x7F);
               wr(c, SE_DMA_GENERAL_CFG, rd(c, SE_DMA_GENERAL_CFG) | 0xFu);
               wr(c, GENI_OUTPUT_CTRL, 0x7F);
-              DiagLog("G1");
               wr(c, GENI_FORCE_DEFAULT_REG, 1);
-              DiagLog("G2");
 
               wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF); wr(c, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFF);
               wr(c, SE_DMA_TX_IRQ_CLR, 0xFFFFFFFF); wr(c, SE_DMA_RX_IRQ_CLR, 0xFFFFFFFF);
@@ -340,7 +307,6 @@ jobs:
               wr(c, SE_GENI_DMA_MODE_EN, rd(c, SE_GENI_DMA_MODE_EN) & ~1u);
               wr(c, SE_IRQ_EN, 0);
               wr(c, SE_GENI_M_IRQ_EN, M_CMD_DONE | M_CMD_ERR_MASK | M_RX_FIFO_WM | M_RX_FIFO_LAST);
-              DiagLog("G3");
 
               /* Himax HX83121A SPI_MODE_3: CPHA=BIT(0)=1, CPOL=BIT(2)=4, 8-bit words, CS0 */
               wr(c, SE_SPI_LOOPBACK, 0);
@@ -357,9 +323,6 @@ jobs:
               wr(c, GENI_CLK_SEL, 0);
               wr(c, GENI_SER_M_CLK_CFG, (5u << 4) | 1u);
               wr(c, GENI_SER_S_CLK_CFG, (5u << 4) | 1u);
-              RtlStringCbPrintfA(msg, sizeof(msg), "G4 m_clk=%08X cpha=%08X cpol=%08X trans=%08X",
-                  rd(c, GENI_SER_M_CLK_CFG), rd(c, SE_SPI_CPHA), rd(c, SE_SPI_CPOL), rd(c, SE_SPI_TRANS_CFG));
-              DiagLog(msg);
               return STATUS_SUCCESS;
           }
 
@@ -393,7 +356,7 @@ jobs:
                       return STATUS_IO_DEVICE_ERROR;
                   }
                   if ((st & M_CMD_DONE) && txw >= words && (!rx || got >= len)) { wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF); return STATUS_SUCCESS; }
-                  if (++spin > 200000) break;
+                  if (++spin > 50000) break;
                   KeStallExecutionProcessor(1);
               }
               wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2);
@@ -469,10 +432,7 @@ jobs:
           {
               PUCHAR p100 = MapPhys(TLMM_NORTH_BASE + 0x1000ull * 100u, 0x1000);
               LARGE_INTEGER d;
-              if (!p100) {
-                  DiagLog("HxPinReset100: map failed");
-                  return;
-              }
+              if (!p100) return;
               /* Ensure GPIO 100 is output (func=0, OE=1, drive=16mA, pull-up) */
               WRITE_REGISTER_ULONG((volatile ULONG *)p100, 3u | (0u << 2) | (7u << 6) | (1u << 9));
               WRITE_REGISTER_ULONG((volatile ULONG *)(p100 + 4), 0u);
@@ -482,51 +442,22 @@ jobs:
               d.QuadPart = -3000000LL; /* 300 ms high for FW boot */
               KeDelayExecutionThread(KernelMode, FALSE, &d);
               MmUnmapIoSpace(p100, 0x1000);
-              DiagLog("HxPinReset100: pulsed LOW 25ms -> HIGH 300ms");
           }
 
-          static VOID LogChipRegs(PDEV_CTX c, PCSTR tag)
+          static VOID HxInitChip(PDEV_CTX c)
           {
-              UCHAR r13 = 0, id[4] = { 0 }, cs[4] = { 0 }, re[4] = { 0 }, fw[4] = { 0 }, ev[HX_TOUCH_INFO_SZ] = { 0 };
-              NTSTATUS s1, s2, s3, s4, s5, s6;
-              CHAR msg[256];
-              s1 = HxBusRead(c, 0x13, &r13, 1);
-              s2 = HxRegRead32(c, 0x900000D0u, id);
-              s3 = HxRegRead32(c, 0x900000A8u, cs);
-              s4 = HxRegRead32(c, 0x900000E4u, re);
-              s5 = HxRegRead32(c, 0x10007004u, fw);
-              s6 = HxReadEventStack(c, ev, HX_TOUCH_INFO_SZ);
-              RtlStringCbPrintfA(msg, sizeof(msg),
-                  "[%s] r13=%02X(%08X) id=%02X%02X%02X cs=%02X(%08X) re=%02X%02X fw=%02X%02X%02X%02X ev(%08X)=%02X %02X %02X %02X pt52=%02X %02X %02X %02X",
-                  tag, r13, s1, id[3], id[2], id[1], cs[0], s3, re[0], re[1],
-                  fw[0], fw[1], fw[2], fw[3], s6,
-                  ev[0], ev[1], ev[2], ev[3],
-                  ev[52], ev[53], ev[54], ev[55]);
-              UNREFERENCED_PARAMETER(s2);
-              UNREFERENCED_PARAMETER(s4);
-              UNREFERENCED_PARAMETER(s5);
-              DiagLog(msg);
-          }
-
-          static VOID HxReadEventStackNoBurst(PDEV_CTX c, UCHAR *buf, ULONG len, NTSTATUS *outSt)
-          {
-              *outSt = HxBusRead(c, 0x30, buf, len);
-          }
-
-          static VOID ProbeMode3Once(PDEV_CTX c)
-          {
-              UCHAR cs[4] = { 0 };
+              UCHAR id[4] = { 0 }, cs[4] = { 0 }, fw[4] = { 0 };
               LARGE_INTEGER d;
+              CHAR msg[160];
 
-              /* 1. Inspect pre-reset state */
-              LogChipRegs(c, "preRst");
-
-              /* 2. Hardware pin reset via GPIO 100 and wait 300ms */
+              /* Hardware pin reset via GPIO 100 -> 300ms FW boot */
               HxPinReset100();
-              LogChipRegs(c, "postRst");
 
-              /* 3. If central_state is 0x0C (safe mode) or not 0x05, send interface_on + clear password (sense_on) */
+              (VOID)HxRegRead32(c, 0x900000D0u, id);
               (VOID)HxRegRead32(c, 0x900000A8u, cs);
+              (VOID)HxRegRead32(c, 0x10007004u, fw);
+
+              /* If central_state is not 0x05 (normal), send interface_on + sense_on */
               if (cs[0] != 0x05) {
                   UCHAR clr[4] = { 0 };
                   (VOID)HxBusWrite1(c, 0x13, 0x31);
@@ -536,22 +467,13 @@ jobs:
                   (VOID)HxBusWrite1(c, 0x32, 0x00);
                   d.QuadPart = -1000000LL; /* 100 ms */
                   KeDelayExecutionThread(KernelMode, FALSE, &d);
-                  LogChipRegs(c, "postSenseOn");
+                  (VOID)HxRegRead32(c, 0x900000A8u, cs);
               }
 
-              /* 4. Check event stack with 0x11=0x00 kept low vs direct */
-              {
-                  UCHAR ev[HX_TOUCH_INFO_SZ] = { 0 };
-                  NTSTATUS st = STATUS_SUCCESS;
-                  CHAR msg[180];
-                  (VOID)HxBusWrite1(c, 0x11, 0x00);
-                  HxReadEventStackNoBurst(c, ev, HX_TOUCH_INFO_SZ, &st);
-                  RtlStringCbPrintfA(msg, sizeof(msg),
-                      "[ev11=0] st=%08X d0..7=%02X %02X %02X %02X %02X %02X %02X %02X pt52=%02X %02X %02X %02X",
-                      st, ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7],
-                      ev[52], ev[53], ev[54], ev[55]);
-                  DiagLog(msg);
-              }
+              RtlStringCbPrintfA(msg, sizeof(msg),
+                  "HX83121A ready: id=%02X%02X%02X cs=%02X fw=%02X%02X%02X%02X",
+                  id[3], id[2], id[1], cs[0], fw[0], fw[1], fw[2], fw[3]);
+              DiagLog(msg);
           }
 
           #define FINGER_COLL \
@@ -682,11 +604,11 @@ jobs:
               TOUCH_REPORT rep;
               UCHAR outCnt = 0;
 
-              if (!c->se || !c->inited) return;
+              if (!c->se || !c->inited || !c->polling) return;
 
-              if (c->diagCount == 0) {
-                  c->diagCount = 1;
-                  ProbeMode3Once(c);
+              if (c->needChipInit) {
+                  c->needChipInit = FALSE;
+                  HxInitChip(c);
               }
 
               for (i = 0; i < MAX_CONTACTS; i++) {
@@ -694,15 +616,7 @@ jobs:
               }
 
               rs = HxReadEventStack(c, d, HX_TOUCH_INFO_SZ);
-              if (!NT_SUCCESS(rs)) {
-                  if (anyDown && ++c->emptyWhileDown >= 4) {
-                      c->emptyWhileDown = 0;
-                      SendReleaseAll(c);
-                      anyDown = 0;
-                  }
-                  goto rearm;
-              }
-              if (IsAllSame00orFF(d, HX_TOUCH_INFO_SZ)) {
+              if (!NT_SUCCESS(rs) || IsAllSame00orFF(d, HX_TOUCH_INFO_SZ)) {
                   if (anyDown && ++c->emptyWhileDown >= 4) {
                       c->emptyWhileDown = 0;
                       SendReleaseAll(c);
@@ -780,7 +694,7 @@ jobs:
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
           {
               WDF_DRIVER_CONFIG cfg;
-              DiagLog("DriverEntry (dagu HX83121A v13 final: 12800x20480)");
+              DiagLog("DriverEntry (dagu HX83121A v14: 12800x20480)");
               WDF_DRIVER_CONFIG_INIT(&cfg, NtDeviceAdd);
               return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
           }
@@ -820,22 +734,12 @@ jobs:
           {
               PDEV_CTX c = GetCtx(dev); ULONG i;
               UNREFERENCED_PARAMETER(raw);
-              DiagLog("NtPrepare enter");
               for (i = 0; i < WdfCmResourceListGetCount(xl); i++) {
                   PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(xl, i);
                   if (r->Type == CmResourceTypeMemory && !c->se) {
-                      CHAR msg[160];
-                      if (r->u.Memory.Start.QuadPart != 0x990000) {
-                          RtlStringCbPrintfA(msg, sizeof(msg), "NtPrepare skip mem Start=%016I64X Len=%lX",
-                              r->u.Memory.Start.QuadPart, r->u.Memory.Length);
-                          DiagLog(msg);
-                          return STATUS_SUCCESS;
-                      }
+                      if (r->u.Memory.Start.QuadPart != 0x990000) return STATUS_SUCCESS;
                       c->seLen = r->u.Memory.Length;
                       c->se = (PUCHAR)MmMapIoSpaceEx(r->u.Memory.Start, c->seLen, PAGE_READWRITE | PAGE_NOCACHE);
-                      RtlStringCbPrintfA(msg, sizeof(msg), "NtPrepare mapped Start=%016I64X Len=%lX se=%p",
-                          r->u.Memory.Start.QuadPart, c->seLen, c->se);
-                      DiagLog(msg);
                   }
               }
               return STATUS_SUCCESS;
@@ -854,17 +758,17 @@ jobs:
           {
               PDEV_CTX c = GetCtx(dev);
               NTSTATUS ist;
-              CHAR msg[128];
-              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v13 enter from D%d se=%p", (int)prev - 1, c->se);
-              DiagLog(msg);
+              CHAR msg[96];
               if (!c->se) return STATUS_SUCCESS;
               ist = GeniInit(c);
-              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v13 GeniInit=%08X", ist);
+              RtlStringCbPrintfA(msg, sizeof(msg), "D0Entry v14 from D%d GeniInit=%08X", (int)prev - 1, ist);
               DiagLog(msg);
               if (NT_SUCCESS(ist)) {
                   c->inited = TRUE;
+                  c->needChipInit = TRUE;
+                  c->emptyWhileDown = 0;
                   c->polling = TRUE;
-                  if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(250));
+                  if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(200));
               }
               return STATUS_SUCCESS;
           }
@@ -872,11 +776,13 @@ jobs:
           NTSTATUS NtD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE target)
           {
               PDEV_CTX c = GetCtx(dev);
-              CHAR msg[64];
-              RtlStringCbPrintfA(msg, sizeof(msg), "D0Exit -> D%d", (int)target - 1);
-              DiagLog(msg);
+              UNREFERENCED_PARAMETER(target);
               c->polling = FALSE;
               if (c->poll) WdfTimerStop(c->poll, TRUE);
+              /* Release any active touches and clear state to prevent ghost touches after wake */
+              SendReleaseAll(c);
+              RtlZeroMemory(c->down, sizeof(c->down));
+              c->emptyWhileDown = 0;
               return STATUS_SUCCESS;
           }
           '@
@@ -900,8 +806,9 @@ jobs:
           msbuild elish-touch.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:EnableInf2cat=false /p:ApiValidator_Enable=false /p:InfVerif_Enable=false /p:SignMode=Off /p:TargetPlatformVersion="$($kit.Name)" /m
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
+          $utcDate = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy")
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,2.0.0.12'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', "DriverVer   = $utcDate,2.0.1.14"
           $infContent = $infContent -replace 'Desc\s*=.*', 'Desc = "Xiaomi Pad 5 Pro 12.4 Touchscreen (HX83121A)"'
           Set-Content -Path "elish-touch.inf" -Value $infContent -Encoding ASCII
 
