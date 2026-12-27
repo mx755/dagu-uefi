@@ -21,13 +21,21 @@ jobs:
         with:
           vs-version: '[17.0,18.0)'
 
-      - name: Write Nanosic 803 I2C KMDF HID Keyboard Driver (dagu v1)
+      - name: Write Nanosic 803 I2C KMDF HID Keyboard Driver (dagu v7)
         shell: pwsh
         run: |
           $code = @'
           /*
-           * dagu-keyboard.c - Xiaomi Pad 5 Pro 12.4 (dagu) Nanosic 803 I2C HID Keyboard/Mouse Driver (v1)
+           * dagu-keyboard.c - Xiaomi Pad 5 Pro 12.4 (dagu) Nanosic 803 I2C HID Keyboard/Mouse/Consumer Driver (v7)
+           * Author: CoolApk @牙酷9527 (https://github.com/mx755/dagu-uefi)
            * Bus: QUP0 SE2 GENI I2C (0x00988000), Slave: 0x4C, Root-enumerated ROOT\DAGU_KB
+           * v7 bugfixes:
+           *   1. Global singleton guard (g_activeInst) prevents duplicate ROOT\DAGU_KB instances from colliding on SE2 MMIO
+           *   2. Non-blocking D0Entry: defers hardware reset & I2C init by 2.5s into passive timer (prevents boot hang)
+           *   3. Safe 5ms I2C spin timeout + exponential backoff (10ms -> 500ms) on NACK/detached keyboard (prevents CPU starvation)
+           *   4. Native MSB-first GENI FIFO packing (GeniPacking8), removing BitRev8 workaround
+           *   5. Exact multi-packet Nanosic_i2c_parse loop (0x05 kbd 9B, 0x02 mouse 8B, 0x06 consumer 5B, skip 0x22/0x23/0x19)
+           *   6. Handle IOCTL_HID_SEND_IDLE_NOTIFICATION_REQUEST cleanly + dynamic UTC DriverVer
            */
           #include <ntddk.h>
           #include <wdf.h>
@@ -59,6 +67,7 @@ jobs:
           #define GENI_SER_M_CLK_CFG           0x048
           #define GENI_FW_REVISION_RO          0x068
           #define GENI_CLK_SEL                 0x07C
+          #define SE_GENI_BYTE_GRAN            0x254
           #define SE_GENI_DMA_MODE_EN          0x258
           #define SE_GENI_TX_PACKING_CFG0      0x260
           #define SE_GENI_TX_PACKING_CFG1      0x264
@@ -92,20 +101,25 @@ jobs:
 
           #define RID_KBD                      1
           #define RID_MOUSE                    2
+          #define RID_CONSUMER                 3
 
           #pragma pack(push, 1)
           typedef struct { UCHAR rid; UCHAR mod; UCHAR res; UCHAR keys[6]; } KBD_REPORT;
           typedef struct { UCHAR rid; UCHAR btn; CHAR dx; CHAR dy; CHAR wheel; } MOUSE_REPORT;
+          typedef struct { UCHAR rid; USHORT usage; } CONSUMER_REPORT;
           #pragma pack(pop)
+
+          static volatile LONG g_activeInst = 0;
 
           typedef struct _DEV_CTX {
               PUCHAR se;
-              PUCHAR irqPin;
-              BOOLEAN inited;
+              BOOLEAN ownsHw;
+              BOOLEAN hwReady;
               volatile BOOLEAN polling;
               WDFTIMER poll;
               WDFQUEUE readQ;
               ULONG diagLogs;
+              ULONG errStreak;
           } DEV_CTX, *PDEV_CTX;
           WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
 
@@ -137,7 +151,7 @@ jobs:
               InitializeObjectAttributes(&oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
               if (NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL,
                                           FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF,
-                                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH, NULL, 0))) {
+                                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0))) {
                   ZwWriteFile(h, NULL, NULL, NULL, &io, buf, (ULONG)len, NULL, NULL);
                   ZwClose(h);
               }
@@ -162,12 +176,27 @@ jobs:
               return v;
           }
 
+          static VOID GeniPacking8(PDEV_CTX c)
+          {
+              ULONG cfg[4] = { 0 }, i, idx = 7, cfg0, cfg1;
+              for (i = 0; i < 4; i++) {
+                  cfg[i] = (idx << 5) | (1u << 4) | (7u << 1);
+                  idx = ((i + 1) * 8) + 7;
+              }
+              cfg[3] |= 1u;
+              cfg0 = cfg[0] | (cfg[1] << 10);
+              cfg1 = cfg[2] | (cfg[3] << 10);
+              wr(c, SE_GENI_TX_PACKING_CFG0, cfg0); wr(c, SE_GENI_TX_PACKING_CFG1, cfg1);
+              wr(c, SE_GENI_RX_PACKING_CFG0, cfg0); wr(c, SE_GENI_RX_PACKING_CFG1, cfg1);
+              wr(c, SE_GENI_BYTE_GRAN, 0);
+          }
+
           static NTSTATUS InitClocksAndPins(VOID)
           {
               PUCHAR vote = MapPhys(GCC_VOTE_PAGE, 0x1000);
               PUCHAR qup0 = MapPhys(GCC_QUP0_PAGE, 0x1000);
               PUCHAR core = MapPhys(GCC_CORE_PAGE, 0x1000);
-              ULONG v1, cbS2, cbCore, t, i;
+              ULONG v1, cbS2 = 0x80000000u, cbCore = 0x80000000u, cbCore2x = 0x80000000u, t, i;
               LARGE_INTEGER d;
               CHAR msg[200];
 
@@ -183,21 +212,22 @@ jobs:
               KeMemoryBarrier();
 
               for (t = 0; t < 2000; t++) {
-                  cbS2   = READ_REGISTER_ULONG((volatile ULONG *)(qup0 + GCC_S2_CBCR_OFF));
-                  cbCore = READ_REGISTER_ULONG((volatile ULONG *)(core + GCC_CORE_CBCR_OFF));
-                  if (((cbS2 | cbCore) & 0x80000000u) == 0) break;
+                  cbS2     = READ_REGISTER_ULONG((volatile ULONG *)(qup0 + GCC_S2_CBCR_OFF));
+                  cbCore   = READ_REGISTER_ULONG((volatile ULONG *)(core + GCC_CORE_CBCR_OFF));
+                  cbCore2x = READ_REGISTER_ULONG((volatile ULONG *)(core + GCC_CORE2X_CBCR_OFF));
+                  if (((cbS2 | cbCore | cbCore2x) & 0x80000000u) == 0) break;
                   KeStallExecutionProcessor(1);
               }
 
-              RtlStringCbPrintfA(msg, sizeof(msg), "SE2 clks: vote1=%08X s2_cbcr=%08X core=%08X",
-                  READ_REGISTER_ULONG((volatile ULONG *)(vote + GCC_VOTE1_OFF)), cbS2, cbCore);
+              RtlStringCbPrintfA(msg, sizeof(msg), "SE2 clks: vote1=%08X s2=%08X core=%08X/%08X",
+                  READ_REGISTER_ULONG((volatile ULONG *)(vote + GCC_VOTE1_OFF)), cbS2, cbCore, cbCore2x);
               DiagLog(msg);
 
               MmUnmapIoSpace(vote, 0x1000);
               MmUnmapIoSpace(qup0, 0x1000);
               MmUnmapIoSpace(core, 0x1000);
 
-              if (cbS2 & 0x80000000u) return STATUS_DEVICE_NOT_READY;
+              if ((cbS2 | cbCore | cbCore2x) & 0x80000000u) return STATUS_DEVICE_NOT_READY;
 
               /* QUP0 SE2 I2C pins: GPIO 115 (SDA), 116 (SCL) -> NORTH, func=1 (qup2) */
               for (i = 115; i <= 116; i++) {
@@ -216,7 +246,7 @@ jobs:
               d.QuadPart = -200000LL; /* 20 ms */
               KeDelayExecutionThread(KernelMode, FALSE, &d);
               SetGpioOut(TLMM_WEST, 141, 1);
-              d.QuadPart = -5000000LL; /* 500 ms for Nanosic 803 boot */
+              d.QuadPart = -4000000LL; /* 400 ms for Nanosic 803 boot */
               KeDelayExecutionThread(KernelMode, FALSE, &d);
 
               /* Ensure GPIO 83 (irq_pin) is input with pull-up */
@@ -236,11 +266,16 @@ jobs:
 
           static NTSTATUS GeniI2cInit(PDEV_CTX c)
           {
-              ULONG fw = rd(c, GENI_FW_REVISION_RO), proto = (fw >> 8) & 0xFF;
+              ULONG fw = rd(c, GENI_FW_REVISION_RO), proto = (fw >> 8) & 0xFF, gst = rd(c, GENI_STATUS);
               CHAR msg[128];
-              RtlStringCbPrintfA(msg, sizeof(msg), "SE2 fw=%08X proto=%lu", fw, proto);
+              RtlStringCbPrintfA(msg, sizeof(msg), "SE2 fw=%08X proto=%lu st=%08X", fw, proto, gst);
               DiagLog(msg);
               if (proto != 3) return STATUS_DEVICE_CONFIGURATION_ERROR; /* 3 = I2C */
+
+              if (gst & 1u) {
+                  wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 1);
+                  KeStallExecutionProcessor(500);
+              }
 
               wr(c, GENI_CGC_CTRL, rd(c, GENI_CGC_CTRL) | 0x7F);
               wr(c, SE_DMA_GENERAL_CFG, rd(c, SE_DMA_GENERAL_CFG) | 0xFu);
@@ -256,53 +291,14 @@ jobs:
               wr(c, SE_IRQ_EN, 0);
               wr(c, SE_GENI_M_IRQ_EN, 0xFFFFFFFF);
 
-              /* 8-bit FIFO packing */
-              wr(c, SE_GENI_TX_PACKING_CFG0, 0x0004380Eu);
-              wr(c, SE_GENI_TX_PACKING_CFG1, 0x000C3E0Fu);
-              wr(c, SE_GENI_RX_PACKING_CFG0, 0x0004380Eu);
-              wr(c, SE_GENI_RX_PACKING_CFG1, 0x000C3E0Fu);
+              /* Native MSB-first 8-bit FIFO packing (matches dagu-touch) */
+              GeniPacking8(c);
 
               /* 400 kHz I2C from 19.2 MHz XO: clk_div=2, t_high=10, t_low=11, t_cycle=24 */
               wr(c, GENI_CLK_SEL, 0);
               wr(c, GENI_SER_M_CLK_CFG, (2u << 4) | 1u);
               wr(c, SE_I2C_SCL_COUNTERS, (10u << 20) | (11u << 10) | 24u);
               return STATUS_SUCCESS;
-          }
-
-          static NTSTATUS GeniI2cWrite(PDEV_CTX c, UCHAR addr7, const UCHAR *tx, ULONG len)
-          {
-              ULONG txw = 0, words = (len + 3) / 4, st, spin = 0;
-              wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
-              wr(c, SE_I2C_TX_TRANS_LEN, len);
-              wr(c, SE_GENI_M_CMD0, (I2C_WRITE_OP << 27) | ((ULONG)addr7 << 9));
-              for (;;) {
-                  while (txw < words && (rd(c, SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFu) < 15u) {
-                      ULONG w = 0, b;
-                      for (b = 0; b < 4 && txw * 4 + b < len; b++) w |= (ULONG)tx[txw * 4 + b] << (8 * b);
-                      wr(c, SE_GENI_TX_FIFOn, w); txw++;
-                  }
-                  st = rd(c, SE_GENI_M_IRQ_STATUS);
-                  if (st & M_CMD_ERR_MASK) {
-                      if (rd(c, GENI_STATUS) & 1u) { wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2); KeStallExecutionProcessor(100); }
-                      wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
-                      return STATUS_IO_DEVICE_ERROR;
-                  }
-                  if ((st & M_CMD_DONE) && txw >= words) { wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF); return STATUS_SUCCESS; }
-                  if (++spin > 100000) break;
-                  KeStallExecutionProcessor(1);
-              }
-              wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2);
-              KeStallExecutionProcessor(100);
-              wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
-              return STATUS_IO_TIMEOUT;
-          }
-
-          static __forceinline UCHAR BitRev8(UCHAR x)
-          {
-              x = (UCHAR)(((x & 0xF0u) >> 4) | ((x & 0x0Fu) << 4));
-              x = (UCHAR)(((x & 0xCCu) >> 2) | ((x & 0x33u) << 2));
-              x = (UCHAR)(((x & 0xAAu) >> 1) | ((x & 0x55u) << 1));
-              return x;
           }
 
           static NTSTATUS GeniI2cRead(PDEV_CTX c, UCHAR addr7, UCHAR *rx, ULONG len)
@@ -315,20 +311,20 @@ jobs:
                   ULONG wc = rd(c, SE_GENI_RX_FIFO_STATUS) & 0x01FFFFFFu, k;
                   for (k = 0; k < wc; k++) {
                       ULONG w = rd(c, SE_GENI_RX_FIFOn), b;
-                      for (b = 0; b < 4 && got < len; b++, got++) rx[got] = BitRev8((UCHAR)(w >> (8 * b)));
+                      for (b = 0; b < 4 && got < len; b++, got++) rx[got] = (UCHAR)(w >> (8 * b));
                   }
                   st = rd(c, SE_GENI_M_IRQ_STATUS);
                   if (st & M_CMD_ERR_MASK) {
-                      if (rd(c, GENI_STATUS) & 1u) { wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2); KeStallExecutionProcessor(100); }
+                      if (rd(c, GENI_STATUS) & 1u) { wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2); KeStallExecutionProcessor(50); }
                       wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
                       return STATUS_IO_DEVICE_ERROR;
                   }
                   if ((st & M_CMD_DONE) && got >= len) { wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF); return STATUS_SUCCESS; }
-                  if (++spin > 100000) break;
+                  if (++spin > 5000) break; /* 5ms max stall (400kHz 64B takes ~1.5ms) */
                   KeStallExecutionProcessor(1);
               }
               wr(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2);
-              KeStallExecutionProcessor(100);
+              KeStallExecutionProcessor(50);
               wr(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
               return STATUS_IO_TIMEOUT;
           }
@@ -338,7 +334,7 @@ jobs:
               0x05,0x01, 0x09,0x06, 0xA1,0x01, 0x85,RID_KBD,
                 0x05,0x07, 0x19,0xE0, 0x29,0xE7, 0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x08, 0x81,0x02,
                 0x95,0x01, 0x75,0x08, 0x81,0x01,
-                0x95,0x06, 0x75,0x08, 0x15,0x00, 0x25,0x65, 0x05,0x07, 0x19,0x00, 0x29,0x65, 0x81,0x00,
+                0x95,0x06, 0x75,0x08, 0x15,0x00, 0x25,0xFF, 0x05,0x07, 0x19,0x00, 0x29,0xFF, 0x81,0x00,
               0xC0,
               /* Mouse (RID 2) */
               0x05,0x01, 0x09,0x02, 0xA1,0x01, 0x85,RID_MOUSE,
@@ -347,6 +343,10 @@ jobs:
                   0x95,0x01, 0x75,0x05, 0x81,0x01,
                   0x05,0x01, 0x09,0x30, 0x09,0x31, 0x09,0x38, 0x15,0x81, 0x25,0x7F, 0x75,0x08, 0x95,0x03, 0x81,0x06,
                 0xC0,
+              0xC0,
+              /* Consumer Control (RID 3) */
+              0x05,0x0C, 0x09,0x01, 0xA1,0x01, 0x85,RID_CONSUMER,
+                0x15,0x00, 0x26,0xFF,0x03, 0x19,0x00, 0x2A,0xFF,0x03, 0x75,0x10, 0x95,0x01, 0x81,0x00,
               0xC0
           };
           static const HID_DESCRIPTOR g_HidDesc = {
@@ -372,7 +372,7 @@ jobs:
               case IOCTL_HID_GET_DEVICE_DESCRIPTOR: st = CopyOut(r, &g_HidDesc, sizeof(g_HidDesc)); break;
               case IOCTL_HID_GET_REPORT_DESCRIPTOR: st = CopyOut(r, g_ReportDesc, sizeof(g_ReportDesc)); break;
               case IOCTL_HID_GET_DEVICE_ATTRIBUTES: {
-                  HID_DEVICE_ATTRIBUTES a = { sizeof(a), 0x15D9, 0x00A1, 0x0001 };
+                  HID_DEVICE_ATTRIBUTES a = { sizeof(a), 0x15D9, 0x00A3, 0x0001 };
                   st = CopyOut(r, &a, sizeof(a)); break; }
               case IOCTL_HID_READ_REPORT:
                   st = WdfRequestForwardToIoQueue(r, c->readQ);
@@ -381,9 +381,12 @@ jobs:
               case IOCTL_HID_GET_STRING: {
                   static const WCHAR name[] = L"dagu Magnetic Keyboard (Nanosic 803)";
                   st = CopyOut(r, name, sizeof(name)); break; }
+              case IOCTL_HID_SET_FEATURE:
               case IOCTL_HID_ACTIVATE_DEVICE:
               case IOCTL_HID_DEACTIVATE_DEVICE:
                   st = STATUS_SUCCESS; break;
+              case IOCTL_HID_SEND_IDLE_NOTIFICATION_REQUEST:
+                  st = STATUS_NOT_SUPPORTED; break;
               default:
                   st = STATUS_NOT_SUPPORTED; break;
               }
@@ -400,53 +403,120 @@ jobs:
               return NT_SUCCESS(st) ? TRUE : FALSE;
           }
 
+          /* Mirrors Nanosic_i2c_parse() from dagu Linux kernel nano_i2c.c */
+          static VOID ParseNanosicFrame(PDEV_CTX c, const UCHAR *buf, ULONG len)
+          {
+              ULONG pos = 3;
+              if (len < 6 || buf[0] != 0x57) return;
+              if (buf[2] != 0x39 && buf[2] != 0x4A && buf[2] != 0x5B && buf[2] != 0x6C) return;
+
+              /* Skip optional leading 0x00 padding byte observed on direct read */
+              if (pos < len && buf[pos] == 0x00) pos++;
+
+              while (pos < len) {
+                  UCHAR type = buf[pos];
+                  if (type == 0x05 && pos + 9 <= len) {
+                      /* Keyboard: [0x05, mod, res, k0..k5] */
+                      KBD_REPORT kr;
+                      kr.rid = RID_KBD;
+                      kr.mod = buf[pos + 1];
+                      kr.res = buf[pos + 2];
+                      RtlCopyMemory(kr.keys, &buf[pos + 3], 6);
+                      SendHidReport(c, &kr, sizeof(kr));
+                      pos += 9;
+                  } else if (type == 0x06 && pos + 5 <= len) {
+                      /* Consumer key: [0x06, lo, hi, ...] */
+                      CONSUMER_REPORT cr;
+                      cr.rid = RID_CONSUMER;
+                      cr.usage = (USHORT)((USHORT)buf[pos + 1] | ((USHORT)buf[pos + 2] << 8));
+                      SendHidReport(c, &cr, sizeof(cr));
+                      pos += 5;
+                  } else if (type == 0x02 && pos + 8 <= len) {
+                      /* Mouse: [0x02, btn, dx, dy, wheel, ...] */
+                      MOUSE_REPORT mr;
+                      mr.rid = RID_MOUSE;
+                      mr.btn = buf[pos + 1];
+                      mr.dx = (CHAR)buf[pos + 2];
+                      mr.dy = (CHAR)buf[pos + 3];
+                      mr.wheel = (CHAR)buf[pos + 4];
+                      SendHidReport(c, &mr, sizeof(mr));
+                      pos += 8;
+                  } else if (type == 0x19 && pos + 21 <= len) {
+                      pos += 21;
+                  } else if (type == 0x22 && pos + 16 <= len) {
+                      pos += 16;
+                  } else if (type == 0x23 && pos + 32 <= len) {
+                      pos += 32;
+                  } else {
+                      break;
+                  }
+              }
+          }
+
           VOID KbPoll(WDFTIMER t)
           {
               PDEV_CTX c = GetCtx(WdfTimerGetParentObject(t));
               UCHAR buf[64] = { 0 };
-              UCHAR reg = NANOSIC_ADDR;
               NTSTATUS st;
-              ULONG irq;
-              if (!c->se || !c->inited) return;
+              ULONG irq, delayMs = 10;
+
+              if (!c->ownsHw || !c->polling) return;
+
+              /* Deferred one-time hardware init (never blocks D0Entry / PnP boot) */
+              if (!c->hwReady) {
+                  st = InitClocksAndPins();
+                  if (!NT_SUCCESS(st)) {
+                      c->errStreak++;
+                      delayMs = (c->errStreak < 5) ? 500 : 2000;
+                      goto rearm;
+                  }
+                  if (!c->se) c->se = MapPhys(SE2_I2C_BASE, 0x4000);
+                  if (!c->se) return;
+                  st = GeniI2cInit(c);
+                  if (!NT_SUCCESS(st)) {
+                      c->errStreak++;
+                      delayMs = 2000;
+                      goto rearm;
+                  }
+                  c->hwReady = TRUE;
+                  c->errStreak = 0;
+              }
 
               irq = ReadGpioIn(TLMM_NORTH, 83);
+              /* Only poll aggressively when IRQ is low (data ready) or periodically every 10ms */
               st = GeniI2cRead(c, NANOSIC_ADDR, buf, 64);
-              if (NT_SUCCESS(st) && buf[0] == 0x57 && buf[2] != 0 && c->diagLogs < 15) {
-                  CHAR msg[240];
-                  c->diagLogs++;
-                  RtlStringCbPrintfA(msg, sizeof(msg),
-                      "PKT#%lu irq=%lu d0..15=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
-                      c->diagLogs, irq,
-                      buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-                      buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]);
-                  DiagLog(msg);
-              }
-              if (NT_SUCCESS(st) && buf[0] == 0x57 && (buf[2] == 0x39 || buf[2] == 0x4A || buf[2] == 0x5B || buf[2] == 0x6C)) {
-                  ULONG off = (buf[3] == 0x00 && buf[4] != 0x00) ? 4u : 3u;
-                  if (buf[off] == 0x05) {
-                      KBD_REPORT kr;
-                      kr.rid = RID_KBD;
-                      kr.mod = buf[off + 1];
-                      kr.res = buf[off + 2];
-                      RtlCopyMemory(kr.keys, &buf[off + 3], 6);
-                      SendHidReport(c, &kr, sizeof(kr));
-                  } else if (buf[off] == 0x02) {
-                      MOUSE_REPORT mr;
-                      mr.rid = RID_MOUSE;
-                      mr.btn = buf[off + 1];
-                      mr.dx = (CHAR)buf[off + 2];
-                      mr.dy = (CHAR)buf[off + 3];
-                      mr.wheel = (CHAR)buf[off + 4];
-                      SendHidReport(c, &mr, sizeof(mr));
+              if (NT_SUCCESS(st)) {
+                  c->errStreak = 0;
+                  if (buf[0] == 0x57 && buf[2] != 0) {
+                      if (c->diagLogs < 8) {
+                          CHAR msg[220];
+                          c->diagLogs++;
+                          RtlStringCbPrintfA(msg, sizeof(msg),
+                              "PKT#%lu irq=%lu d0..15=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                              c->diagLogs, irq,
+                              buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                              buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]);
+                          DiagLog(msg);
+                      }
+                      ParseNanosicFrame(c, buf, sizeof(buf));
                   }
+                  delayMs = (irq == 0) ? 8 : 16;
+              } else {
+                  /* Exponential backoff when keyboard is detached or NACKing */
+                  if (c->errStreak < 100) c->errStreak++;
+                  if (c->errStreak < 5) delayMs = 50;
+                  else if (c->errStreak < 20) delayMs = 200;
+                  else delayMs = 500;
               }
-              if (c->polling && c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(8));
+
+          rearm:
+              if (c->polling && c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(delayMs));
           }
 
           NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
           {
               WDF_DRIVER_CONFIG cfg;
-              DiagLog("DriverEntry (dagu Nanosic 803 v1)");
+              DiagLog("DriverEntry (dagu Nanosic 803 v7)");
               WDF_DRIVER_CONFIG_INIT(&cfg, KbDeviceAdd);
               return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
           }
@@ -486,24 +556,29 @@ jobs:
               c->polling = FALSE;
               if (c->poll) WdfTimerStop(c->poll, TRUE);
               if (c->se) { MmUnmapIoSpace(c->se, 0x4000); c->se = NULL; }
+              if (c->ownsHw) {
+                  c->ownsHw = FALSE;
+                  InterlockedExchange(&g_activeInst, 0);
+              }
               return STATUS_SUCCESS;
           }
 
           NTSTATUS KbD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
           {
               PDEV_CTX c = GetCtx(dev);
-              NTSTATUS st;
               UNREFERENCED_PARAMETER(prev);
-              st = InitClocksAndPins();
-              if (!NT_SUCCESS(st)) return STATUS_SUCCESS;
-              if (!c->se) c->se = MapPhys(SE2_I2C_BASE, 0x4000);
-              if (!c->se) return STATUS_SUCCESS;
-              st = GeniI2cInit(c);
-              if (NT_SUCCESS(st)) {
-                  c->inited = TRUE;
-                  c->polling = TRUE;
-                  if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(100));
+              if (!c->ownsHw) {
+                  if (InterlockedCompareExchange(&g_activeInst, 1, 0) != 0) {
+                      DiagLog("KbD0Entry: duplicate ROOT\\DAGU_KB instance skipped");
+                      return STATUS_SUCCESS;
+                  }
+                  c->ownsHw = TRUE;
               }
+              c->hwReady = FALSE;
+              c->errStreak = 0;
+              c->polling = TRUE;
+              /* Defer HW init by 2.5s so PnP boot is never delayed */
+              if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(2500));
               return STATUS_SUCCESS;
           }
 
@@ -511,6 +586,7 @@ jobs:
           {
               PDEV_CTX c = GetCtx(dev); UNREFERENCED_PARAMETER(target);
               c->polling = FALSE;
+              c->hwReady = FALSE;
               if (c->poll) WdfTimerStop(c->poll, TRUE);
               return STATUS_SUCCESS;
           }
@@ -534,8 +610,9 @@ jobs:
           msbuild elish-touch.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:EnableInf2cat=false /p:ApiValidator_Enable=false /p:InfVerif_Enable=false /p:SignMode=Off /p:TargetPlatformVersion="$($kit.Name)" /m
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed!" }
 
+          $utcDate = (Get-Date).ToUniversalTime().ToString("MM/dd/yyyy")
           $infContent = Get-Content "elish-touch.inf" -Raw
-          $infContent = $infContent -replace 'DriverVer\s*=.*', 'DriverVer   = 12/20/2026,1.0.0.6'
+          $infContent = $infContent -replace 'DriverVer\s*=.*', "DriverVer   = $utcDate,1.0.1.7"
           $infContent = $infContent -replace 'CatalogFile\s*=.*', 'CatalogFile = dagu-kb.cat'
           $infContent = $infContent -replace 'elish-touch\.sys', 'dagu-kb.sys'
           $infContent = $infContent -replace '"elish-touch"', '"dagu-kb"'
@@ -557,7 +634,10 @@ jobs:
           Export-Certificate -Cert $cert -FilePath "$outDir\DaguKbCert.cer" -Force | Out-Null
 
           signtool sign /v /fd SHA256 /n "$certName" "$outDir\dagu-kb.sys"
+          if ($LASTEXITCODE -ne 0) { throw "signtool sys failed!" }
           signtool sign /v /fd SHA256 /n "$certName" "$outDir\dagu-kb.cat"
+          if ($LASTEXITCODE -ne 0) { throw "signtool cat failed!" }
+          Get-ChildItem "$outDir" | Format-Table Name, Length -AutoSize
           Pop-Location
 
       - name: Upload dagu-keyboard ARM64 Driver Artifact
