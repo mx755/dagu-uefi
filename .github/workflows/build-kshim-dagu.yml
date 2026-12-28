@@ -12,8 +12,6 @@ on:
           - normal
           - skip_early_mmu
           - skip_menu_direct_uefi
-          - pure_chainload_uefi
-          - early_mmu_only_uefi
   push:
     paths:
       - ".github/workflows/build-kshim-dagu.yml"
@@ -488,40 +486,6 @@ jobs:
               ])
               assert old_sm in t, "select_image pattern not found"
               t = t.replace(old_sm, new_sm, 1)
-          elif diag_mode == "pure_chainload_uefi":
-              old_pc = "    const kshim_mmu_early_config_t early_mmu = {"
-              new_pc = "\n".join([
-                  "    {",
-                  "        MANIFEST_VIEW pv = {0};",
-                  "        if (linux_base != 0 && get_manifest(linux_base, manifest_address, manifest_size, &pv)) {",
-                  "            const MANIFEST_ENTRY *pe = pv.entries[pv.manifest->header.default_entry];",
-                  "            if (pe->type == MF_ENTRY_TYPE_FREE_EXEC) {",
-                  "                void (*pfn)(uint64_t, uint64_t, uint64_t, uint64_t) = (void *)(uintptr_t)(linux_base + pe->offset + pe->entry_offset);",
-                  "                pfn(device_tree_address, 0, 0, 0);",
-                  "            }",
-                  "        }",
-                  "    }",
-                  "    const kshim_mmu_early_config_t early_mmu = {",
-              ])
-              assert old_pc in t, "early_mmu decl not found"
-              t = t.replace(old_pc, new_pc, 1)
-          elif diag_mode == "early_mmu_only_uefi":
-              old_eo = "    kshim_boot_metrics_set_mmu(kshim_mmu_is_enabled() ? 1U : 0U, early_mmu_status);"
-              new_eo = "\n".join([
-                  "    kshim_boot_metrics_set_mmu(kshim_mmu_is_enabled() ? 1U : 0U, early_mmu_status);",
-                  "    {",
-                  "        MANIFEST_VIEW pv = {0};",
-                  "        if (linux_base != 0 && get_manifest(linux_base, manifest_address, manifest_size, &pv)) {",
-                  "            const MANIFEST_ENTRY *pe = pv.entries[pv.manifest->header.default_entry];",
-                  "            if (pe->type == MF_ENTRY_TYPE_FREE_EXEC) {",
-                  "                (void)kshim_mmu_prepare_handoff();",
-                  "                arm64_boot_image(linux_base + pe->offset + pe->entry_offset, device_tree_address, 0, 0, 0);",
-                  "            }",
-                  "        }",
-                  "    }",
-              ])
-              assert old_eo in t, "set_mmu line not found"
-              t = t.replace(old_eo, new_eo, 1)
 
           main_path.write_text(t, encoding="utf-8")
 
