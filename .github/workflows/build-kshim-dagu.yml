@@ -109,291 +109,319 @@ jobs:
           assert mmu_path.exists(), f"{mmu_path} not found"
           t = mmu_path.read_text(encoding="utf-8")
 
-          old_ctx = """    uint64_t entry_el;
-    uint8_t configured;
-} mmu_context_t;"""
-          new_ctx = """    uint64_t entry_el;
-    uint64_t fdt_base;
-    uint64_t fdt_size;
-    uint64_t saved_sctlr;
-    uint64_t saved_tcr;
-    uint64_t saved_mair;
-    uint64_t saved_ttbr0;
-    uint64_t saved_hcr;
-    uint8_t saved_valid;
-    uint8_t configured;
-} mmu_context_t;"""
+          old_ctx = "\n".join([
+              "    uint64_t entry_el;",
+              "    uint8_t configured;",
+              "} mmu_context_t;",
+          ])
+          new_ctx = "\n".join([
+              "    uint64_t entry_el;",
+              "    uint64_t fdt_base;",
+              "    uint64_t fdt_size;",
+              "    uint64_t saved_sctlr;",
+              "    uint64_t saved_tcr;",
+              "    uint64_t saved_mair;",
+              "    uint64_t saved_ttbr0;",
+              "    uint64_t saved_hcr;",
+              "    uint8_t saved_valid;",
+              "    uint8_t configured;",
+              "} mmu_context_t;",
+          ])
           assert old_ctx in t, "mmu_context_t pattern not found"
           t = t.replace(old_ctx, new_ctx, 1)
 
-          old_en_el1 = """    if (exception_level == CURRENT_EL1) {
-        /* 48-bit TTBR0, WB table walks, inner-shareable, TTBR1 disabled. */"""
-          new_en_el1 = """    if (exception_level == CURRENT_EL1) {
-        if (!mMmu.saved_valid) {
-            __asm__ volatile("mrs %0, sctlr_el1" : "=r"(mMmu.saved_sctlr));
-            __asm__ volatile("mrs %0, tcr_el1" : "=r"(mMmu.saved_tcr));
-            __asm__ volatile("mrs %0, mair_el1" : "=r"(mMmu.saved_mair));
-            __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(mMmu.saved_ttbr0));
-            mMmu.saved_valid = 1U;
-        }
-        /* 48-bit TTBR0, WB table walks, inner-shareable, TTBR1 disabled. */"""
+          old_en_el1 = "\n".join([
+              "    if (exception_level == CURRENT_EL1) {",
+              "        /* 48-bit TTBR0, WB table walks, inner-shareable, TTBR1 disabled. */",
+          ])
+          new_en_el1 = "\n".join([
+              "    if (exception_level == CURRENT_EL1) {",
+              "        if (!mMmu.saved_valid) {",
+              "            __asm__ volatile(\"mrs %0, sctlr_el1\" : \"=r\"(mMmu.saved_sctlr));",
+              "            __asm__ volatile(\"mrs %0, tcr_el1\" : \"=r\"(mMmu.saved_tcr));",
+              "            __asm__ volatile(\"mrs %0, mair_el1\" : \"=r\"(mMmu.saved_mair));",
+              "            __asm__ volatile(\"mrs %0, ttbr0_el1\" : \"=r\"(mMmu.saved_ttbr0));",
+              "            mMmu.saved_valid = 1U;",
+              "        }",
+              "        /* 48-bit TTBR0, WB table walks, inner-shareable, TTBR1 disabled. */",
+          ])
           assert old_en_el1 in t, "enable_at_el EL1 pattern not found"
           t = t.replace(old_en_el1, new_en_el1, 1)
 
-          old_en_el2 = """        /* Use the non-VHE EL2 translation regime and keep execution at EL2. */
-        __asm__ volatile("mrs %0, hcr_el2" : "=r"(hcr));"""
-          new_en_el2 = """        if (!mMmu.saved_valid) {
-            __asm__ volatile("mrs %0, sctlr_el2" : "=r"(mMmu.saved_sctlr));
-            __asm__ volatile("mrs %0, tcr_el2" : "=r"(mMmu.saved_tcr));
-            __asm__ volatile("mrs %0, mair_el2" : "=r"(mMmu.saved_mair));
-            __asm__ volatile("mrs %0, ttbr0_el2" : "=r"(mMmu.saved_ttbr0));
-            __asm__ volatile("mrs %0, hcr_el2" : "=r"(mMmu.saved_hcr));
-            mMmu.saved_valid = 1U;
-        }
-        /* Use the non-VHE EL2 translation regime and keep execution at EL2. */
-        __asm__ volatile("mrs %0, hcr_el2" : "=r"(hcr));"""
+          old_en_el2 = "\n".join([
+              "        /* Use the non-VHE EL2 translation regime and keep execution at EL2. */",
+              "        __asm__ volatile(\"mrs %0, hcr_el2\" : \"=r\"(hcr));",
+          ])
+          new_en_el2 = "\n".join([
+              "        if (!mMmu.saved_valid) {",
+              "            __asm__ volatile(\"mrs %0, sctlr_el2\" : \"=r\"(mMmu.saved_sctlr));",
+              "            __asm__ volatile(\"mrs %0, tcr_el2\" : \"=r\"(mMmu.saved_tcr));",
+              "            __asm__ volatile(\"mrs %0, mair_el2\" : \"=r\"(mMmu.saved_mair));",
+              "            __asm__ volatile(\"mrs %0, ttbr0_el2\" : \"=r\"(mMmu.saved_ttbr0));",
+              "            __asm__ volatile(\"mrs %0, hcr_el2\" : \"=r\"(mMmu.saved_hcr));",
+              "            mMmu.saved_valid = 1U;",
+              "        }",
+              "        /* Use the non-VHE EL2 translation regime and keep execution at EL2. */",
+              "        __asm__ volatile(\"mrs %0, hcr_el2\" : \"=r\"(hcr));",
+          ])
           assert old_en_el2 in t, "enable_at_el EL2 pattern not found"
           t = t.replace(old_en_el2, new_en_el2, 1)
 
-          old_dis = """static void disable_at_el(uint64_t exception_level)
-{
-#if defined(__aarch64__)
-    uint64_t sctlr;
-
-    __asm__ volatile("dsb sy" ::: "memory");
-    if (exception_level == CURRENT_EL1) {
-        __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-        sctlr &= ~(SCTLR_M | SCTLR_C | SCTLR_I);
-        __asm__ volatile(
-            "msr sctlr_el1, %0\\n"
-            "isb\\n"
-            "tlbi vmalle1\\n"
-            "dsb sy\\n"
-            "isb"
-            : : "r"(sctlr) : "memory");
-    } else if (exception_level == CURRENT_EL2) {
-        __asm__ volatile("mrs %0, sctlr_el2" : "=r"(sctlr));
-        sctlr &= ~(SCTLR_M | SCTLR_C | SCTLR_I);
-        __asm__ volatile(
-            "msr sctlr_el2, %0\\n"
-            "isb\\n"
-            "tlbi alle2\\n"
-            "dsb sy\\n"
-            "isb"
-            : : "r"(sctlr) : "memory");
-    }
-#else
-    (void)exception_level;
-#endif
-}"""
-          new_dis = """static void disable_at_el(uint64_t exception_level)
-{
-#if defined(__aarch64__)
-    uint64_t mask = SCTLR_M | SCTLR_C | SCTLR_I;
-    uint64_t saved_valid = mMmu.saved_valid;
-    uint64_t restored_sctlr = mMmu.saved_sctlr & ~mask;
-    uint64_t saved_tcr = mMmu.saved_tcr;
-    uint64_t saved_mair = mMmu.saved_mair;
-    uint64_t saved_ttbr0 = mMmu.saved_ttbr0;
-    uint64_t saved_hcr = mMmu.saved_hcr;
-
-    __asm__ volatile("dsb sy" ::: "memory");
-    if (exception_level == CURRENT_EL1) {
-        __asm__ volatile(
-            "mrs x0, sctlr_el1\\n"
-            "bic x0, x0, %0\\n"
-            "msr sctlr_el1, x0\\n"
-            "isb\\n"
-            "mrs x0, clidr_el1\\n"
-            "ubfx x3, x0, #24, #3\\n"
-            "cbz x3, 5f\\n"
-            "mrs x7, s3_0_c0_c7_2\\n"
-            "ubfx x7, x7, #20, #4\\n"
-            "mov x10, #0\\n"
-            "1:\\n"
-            "add x2, x10, x10, lsr #1\\n"
-            "lsr x1, x0, x2\\n"
-            "and x1, x1, #7\\n"
-            "cmp x1, #2\\n"
-            "b.lt 4f\\n"
-            "msr csselr_el1, x10\\n"
-            "isb\\n"
-            "mrs x1, ccsidr_el1\\n"
-            "and x2, x1, #7\\n"
-            "add x2, x2, #4\\n"
-            "cbz x7, 6f\\n"
-            "ubfx x4, x1, #3, #21\\n"
-            "ubfx x6, x1, #32, #24\\n"
-            "b 7f\\n"
-            "6:\\n"
-            "ubfx x4, x1, #3, #10\\n"
-            "ubfx x6, x1, #13, #15\\n"
-            "7:\\n"
-            "clz w5, w4\\n"
-            "lsl w9, w4, w5\\n"
-            "2:\\n"
-            "mov w11, w6\\n"
-            "3:\\n"
-            "lsl w12, w11, w2\\n"
-            "orr w12, w12, w9\\n"
-            "orr w12, w12, w10\\n"
-            "dc cisw, x12\\n"
-            "subs w11, w11, #1\\n"
-            "b.ge 3b\\n"
-            "subs x4, x4, #1\\n"
-            "b.lt 4f\\n"
-            "lsl w9, w4, w5\\n"
-            "b 2b\\n"
-            "4:\\n"
-            "add x10, x10, #2\\n"
-            "cmp x3, x10, lsr #1\\n"
-            "b.gt 1b\\n"
-            "5:\\n"
-            "msr csselr_el1, xzr\\n"
-            "dsb sy\\n"
-            "ic iallu\\n"
-            "tlbi vmalle1\\n"
-            "dsb sy\\n"
-            "isb"
-            : : "r"(mask)
-            : "x0","x1","x2","x3","x4","x5","x6","x7","x9","x10","x11","x12","cc","memory");
-        if (saved_valid) {
-            __asm__ volatile(
-                "msr tcr_el1, %0\\n"
-                "msr mair_el1, %1\\n"
-                "msr ttbr0_el1, %2\\n"
-                "msr sctlr_el1, %3\\n"
-                "dsb sy\\n"
-                "isb"
-                : : "r"(saved_tcr), "r"(saved_mair), "r"(saved_ttbr0), "r"(restored_sctlr)
-                : "memory");
-        }
-    } else if (exception_level == CURRENT_EL2) {
-        __asm__ volatile(
-            "mrs x0, sctlr_el2\\n"
-            "bic x0, x0, %0\\n"
-            "msr sctlr_el2, x0\\n"
-            "isb\\n"
-            "mrs x0, clidr_el1\\n"
-            "ubfx x3, x0, #24, #3\\n"
-            "cbz x3, 5f\\n"
-            "mrs x7, s3_0_c0_c7_2\\n"
-            "ubfx x7, x7, #20, #4\\n"
-            "mov x10, #0\\n"
-            "1:\\n"
-            "add x2, x10, x10, lsr #1\\n"
-            "lsr x1, x0, x2\\n"
-            "and x1, x1, #7\\n"
-            "cmp x1, #2\\n"
-            "b.lt 4f\\n"
-            "msr csselr_el1, x10\\n"
-            "isb\\n"
-            "mrs x1, ccsidr_el1\\n"
-            "and x2, x1, #7\\n"
-            "add x2, x2, #4\\n"
-            "cbz x7, 6f\\n"
-            "ubfx x4, x1, #3, #21\\n"
-            "ubfx x6, x1, #32, #24\\n"
-            "b 7f\\n"
-            "6:\\n"
-            "ubfx x4, x1, #3, #10\\n"
-            "ubfx x6, x1, #13, #15\\n"
-            "7:\\n"
-            "clz w5, w4\\n"
-            "lsl w9, w4, w5\\n"
-            "2:\\n"
-            "mov w11, w6\\n"
-            "3:\\n"
-            "lsl w12, w11, w2\\n"
-            "orr w12, w12, w9\\n"
-            "orr w12, w12, w10\\n"
-            "dc cisw, x12\\n"
-            "subs w11, w11, #1\\n"
-            "b.ge 3b\\n"
-            "subs x4, x4, #1\\n"
-            "b.lt 4f\\n"
-            "lsl w9, w4, w5\\n"
-            "b 2b\\n"
-            "4:\\n"
-            "add x10, x10, #2\\n"
-            "cmp x3, x10, lsr #1\\n"
-            "b.gt 1b\\n"
-            "5:\\n"
-            "msr csselr_el1, xzr\\n"
-            "dsb sy\\n"
-            "ic iallu\\n"
-            "tlbi alle2\\n"
-            "dsb sy\\n"
-            "isb"
-            : : "r"(mask)
-            : "x0","x1","x2","x3","x4","x5","x6","x7","x9","x10","x11","x12","cc","memory");
-        if (saved_valid) {
-            __asm__ volatile(
-                "msr hcr_el2, %0\\n"
-                "msr tcr_el2, %1\\n"
-                "msr mair_el2, %2\\n"
-                "msr ttbr0_el2, %3\\n"
-                "msr sctlr_el2, %4\\n"
-                "dsb sy\\n"
-                "isb"
-                : : "r"(saved_hcr), "r"(saved_tcr), "r"(saved_mair), "r"(saved_ttbr0), "r"(restored_sctlr)
-                : "memory");
-        }
-    }
-#else
-    (void)exception_level;
-#endif
-}"""
+          old_dis = "\n".join([
+              "static void disable_at_el(uint64_t exception_level)",
+              "{",
+              "#if defined(__aarch64__)",
+              "    uint64_t sctlr;",
+              "",
+              "    __asm__ volatile(\"dsb sy\" ::: \"memory\");",
+              "    if (exception_level == CURRENT_EL1) {",
+              "        __asm__ volatile(\"mrs %0, sctlr_el1\" : \"=r\"(sctlr));",
+              "        sctlr &= ~(SCTLR_M | SCTLR_C | SCTLR_I);",
+              "        __asm__ volatile(",
+              "            \"msr sctlr_el1, %0\\n\"",
+              "            \"isb\\n\"",
+              "            \"tlbi vmalle1\\n\"",
+              "            \"dsb sy\\n\"",
+              "            \"isb\"",
+              "            : : \"r\"(sctlr) : \"memory\");",
+              "    } else if (exception_level == CURRENT_EL2) {",
+              "        __asm__ volatile(\"mrs %0, sctlr_el2\" : \"=r\"(sctlr));",
+              "        sctlr &= ~(SCTLR_M | SCTLR_C | SCTLR_I);",
+              "        __asm__ volatile(",
+              "            \"msr sctlr_el2, %0\\n\"",
+              "            \"isb\\n\"",
+              "            \"tlbi alle2\\n\"",
+              "            \"dsb sy\\n\"",
+              "            \"isb\"",
+              "            : : \"r\"(sctlr) : \"memory\");",
+              "    }",
+              "#else",
+              "    (void)exception_level;",
+              "#endif",
+              "}",
+          ])
+          new_dis = "\n".join([
+              "static void disable_at_el(uint64_t exception_level)",
+              "{",
+              "#if defined(__aarch64__)",
+              "    uint64_t mask = SCTLR_M | SCTLR_C | SCTLR_I;",
+              "    uint64_t saved_valid = mMmu.saved_valid;",
+              "    uint64_t restored_sctlr = mMmu.saved_sctlr & ~mask;",
+              "    uint64_t saved_tcr = mMmu.saved_tcr;",
+              "    uint64_t saved_mair = mMmu.saved_mair;",
+              "    uint64_t saved_ttbr0 = mMmu.saved_ttbr0;",
+              "    uint64_t saved_hcr = mMmu.saved_hcr;",
+              "",
+              "    __asm__ volatile(\"dsb sy\" ::: \"memory\");",
+              "    if (exception_level == CURRENT_EL1) {",
+              "        __asm__ volatile(",
+              "            \"mrs x0, sctlr_el1\\n\"",
+              "            \"bic x0, x0, %0\\n\"",
+              "            \"msr sctlr_el1, x0\\n\"",
+              "            \"isb\\n\"",
+              "            \"mrs x0, clidr_el1\\n\"",
+              "            \"ubfx x3, x0, #24, #3\\n\"",
+              "            \"cbz x3, 5f\\n\"",
+              "            \"mrs x7, s3_0_c0_c7_2\\n\"",
+              "            \"ubfx x7, x7, #20, #4\\n\"",
+              "            \"mov x10, #0\\n\"",
+              "            \"1:\\n\"",
+              "            \"add x2, x10, x10, lsr #1\\n\"",
+              "            \"lsr x1, x0, x2\\n\"",
+              "            \"and x1, x1, #7\\n\"",
+              "            \"cmp x1, #2\\n\"",
+              "            \"b.lt 4f\\n\"",
+              "            \"msr csselr_el1, x10\\n\"",
+              "            \"isb\\n\"",
+              "            \"mrs x1, ccsidr_el1\\n\"",
+              "            \"and x2, x1, #7\\n\"",
+              "            \"add x2, x2, #4\\n\"",
+              "            \"cbz x7, 6f\\n\"",
+              "            \"ubfx x4, x1, #3, #21\\n\"",
+              "            \"ubfx x6, x1, #32, #24\\n\"",
+              "            \"b 7f\\n\"",
+              "            \"6:\\n\"",
+              "            \"ubfx x4, x1, #3, #10\\n\"",
+              "            \"ubfx x6, x1, #13, #15\\n\"",
+              "            \"7:\\n\"",
+              "            \"clz w5, w4\\n\"",
+              "            \"lsl w9, w4, w5\\n\"",
+              "            \"2:\\n\"",
+              "            \"mov w11, w6\\n\"",
+              "            \"3:\\n\"",
+              "            \"lsl w12, w11, w2\\n\"",
+              "            \"orr w12, w12, w9\\n\"",
+              "            \"orr w12, w12, w10\\n\"",
+              "            \"dc cisw, x12\\n\"",
+              "            \"subs w11, w11, #1\\n\"",
+              "            \"b.ge 3b\\n\"",
+              "            \"subs x4, x4, #1\\n\"",
+              "            \"b.lt 4f\\n\"",
+              "            \"lsl w9, w4, w5\\n\"",
+              "            \"b 2b\\n\"",
+              "            \"4:\\n\"",
+              "            \"add x10, x10, #2\\n\"",
+              "            \"cmp x3, x10, lsr #1\\n\"",
+              "            \"b.gt 1b\\n\"",
+              "            \"5:\\n\"",
+              "            \"msr csselr_el1, xzr\\n\"",
+              "            \"dsb sy\\n\"",
+              "            \"ic iallu\\n\"",
+              "            \"tlbi vmalle1\\n\"",
+              "            \"dsb sy\\n\"",
+              "            \"isb\"",
+              "            : : \"r\"(mask)",
+              "            : \"x0\",\"x1\",\"x2\",\"x3\",\"x4\",\"x5\",\"x6\",\"x7\",\"x9\",\"x10\",\"x11\",\"x12\",\"cc\",\"memory\");",
+              "        if (saved_valid) {",
+              "            __asm__ volatile(",
+              "                \"msr tcr_el1, %0\\n\"",
+              "                \"msr mair_el1, %1\\n\"",
+              "                \"msr ttbr0_el1, %2\\n\"",
+              "                \"msr sctlr_el1, %3\\n\"",
+              "                \"dsb sy\\n\"",
+              "                \"isb\"",
+              "                : : \"r\"(saved_tcr), \"r\"(saved_mair), \"r\"(saved_ttbr0), \"r\"(restored_sctlr)",
+              "                : \"memory\");",
+              "        }",
+              "    } else if (exception_level == CURRENT_EL2) {",
+              "        __asm__ volatile(",
+              "            \"mrs x0, sctlr_el2\\n\"",
+              "            \"bic x0, x0, %0\\n\"",
+              "            \"msr sctlr_el2, x0\\n\"",
+              "            \"isb\\n\"",
+              "            \"mrs x0, clidr_el1\\n\"",
+              "            \"ubfx x3, x0, #24, #3\\n\"",
+              "            \"cbz x3, 5f\\n\"",
+              "            \"mrs x7, s3_0_c0_c7_2\\n\"",
+              "            \"ubfx x7, x7, #20, #4\\n\"",
+              "            \"mov x10, #0\\n\"",
+              "            \"1:\\n\"",
+              "            \"add x2, x10, x10, lsr #1\\n\"",
+              "            \"lsr x1, x0, x2\\n\"",
+              "            \"and x1, x1, #7\\n\"",
+              "            \"cmp x1, #2\\n\"",
+              "            \"b.lt 4f\\n\"",
+              "            \"msr csselr_el1, x10\\n\"",
+              "            \"isb\\n\"",
+              "            \"mrs x1, ccsidr_el1\\n\"",
+              "            \"and x2, x1, #7\\n\"",
+              "            \"add x2, x2, #4\\n\"",
+              "            \"cbz x7, 6f\\n\"",
+              "            \"ubfx x4, x1, #3, #21\\n\"",
+              "            \"ubfx x6, x1, #32, #24\\n\"",
+              "            \"b 7f\\n\"",
+              "            \"6:\\n\"",
+              "            \"ubfx x4, x1, #3, #10\\n\"",
+              "            \"ubfx x6, x1, #13, #15\\n\"",
+              "            \"7:\\n\"",
+              "            \"clz w5, w4\\n\"",
+              "            \"lsl w9, w4, w5\\n\"",
+              "            \"2:\\n\"",
+              "            \"mov w11, w6\\n\"",
+              "            \"3:\\n\"",
+              "            \"lsl w12, w11, w2\\n\"",
+              "            \"orr w12, w12, w9\\n\"",
+              "            \"orr w12, w12, w10\\n\"",
+              "            \"dc cisw, x12\\n\"",
+              "            \"subs w11, w11, #1\\n\"",
+              "            \"b.ge 3b\\n\"",
+              "            \"subs x4, x4, #1\\n\"",
+              "            \"b.lt 4f\\n\"",
+              "            \"lsl w9, w4, w5\\n\"",
+              "            \"b 2b\\n\"",
+              "            \"4:\\n\"",
+              "            \"add x10, x10, #2\\n\"",
+              "            \"cmp x3, x10, lsr #1\\n\"",
+              "            \"b.gt 1b\\n\"",
+              "            \"5:\\n\"",
+              "            \"msr csselr_el1, xzr\\n\"",
+              "            \"dsb sy\\n\"",
+              "            \"ic iallu\\n\"",
+              "            \"tlbi alle2\\n\"",
+              "            \"dsb sy\\n\"",
+              "            \"isb\"",
+              "            : : \"r\"(mask)",
+              "            : \"x0\",\"x1\",\"x2\",\"x3\",\"x4\",\"x5\",\"x6\",\"x7\",\"x9\",\"x10\",\"x11\",\"x12\",\"cc\",\"memory\");",
+              "        if (saved_valid) {",
+              "            __asm__ volatile(",
+              "                \"msr hcr_el2, %0\\n\"",
+              "                \"msr tcr_el2, %1\\n\"",
+              "                \"msr mair_el2, %2\\n\"",
+              "                \"msr ttbr0_el2, %3\\n\"",
+              "                \"msr sctlr_el2, %4\\n\"",
+              "                \"dsb sy\\n\"",
+              "                \"isb\"",
+              "                : : \"r\"(saved_hcr), \"r\"(saved_tcr), \"r\"(saved_mair), \"r\"(saved_ttbr0), \"r\"(restored_sctlr)",
+              "                : \"memory\");",
+              "        }",
+              "    }",
+              "#else",
+              "    (void)exception_level;",
+              "#endif",
+              "}",
+          ])
           assert old_dis in t, "disable_at_el pattern not found"
           t = t.replace(old_dis, new_dis, 1)
 
-          old_prep = """    for (size_t index = 0; index < mMmu.region_count; index++) {
-        if (mMmu.regions[index].type == KSHIM_MMU_NORMAL_WB &&
-            (mMmu.regions[index].permissions & KSHIM_MMU_WRITE))
-            clean_range(mMmu.regions[index].base, mMmu.regions[index].size);
-    }"""
-          new_prep = """    for (size_t index = 0; index < mMmu.region_count; index++) {
-        if (mMmu.regions[index].type == KSHIM_MMU_NORMAL_WB &&
-            (mMmu.regions[index].permissions & KSHIM_MMU_WRITE))
-            clean_range(mMmu.regions[index].base, mMmu.regions[index].size);
-    }
-    if (mMmu.fdt_base != 0U && mMmu.fdt_size != 0U)
-        clean_range(mMmu.fdt_base, mMmu.fdt_size);
-    clean_range((uint64_t)(uintptr_t)&mMmu, sizeof(mMmu));"""
+          old_prep = "\n".join([
+              "    for (size_t index = 0; index < mMmu.region_count; index++) {",
+              "        if (mMmu.regions[index].type == KSHIM_MMU_NORMAL_WB &&",
+              "            (mMmu.regions[index].permissions & KSHIM_MMU_WRITE))",
+              "            clean_range(mMmu.regions[index].base, mMmu.regions[index].size);",
+              "    }",
+          ])
+          new_prep = "\n".join([
+              "    for (size_t index = 0; index < mMmu.region_count; index++) {",
+              "        if (mMmu.regions[index].type == KSHIM_MMU_NORMAL_WB &&",
+              "            (mMmu.regions[index].permissions & KSHIM_MMU_WRITE))",
+              "            clean_range(mMmu.regions[index].base, mMmu.regions[index].size);",
+              "    }",
+              "    if (mMmu.fdt_base != 0U && mMmu.fdt_size != 0U)",
+              "        clean_range(mMmu.fdt_base, mMmu.fdt_size);",
+              "    clean_range((uint64_t)(uintptr_t)&mMmu, sizeof(mMmu));",
+          ])
           assert old_prep in t, "prepare_handoff pattern not found"
           t = t.replace(old_prep, new_prep, 1)
 
-          old_fdt_rec = """        if (dt_size != 0U &&
-            map_range(dt_base, dt_size, KSHIM_MMU_NORMAL_WB,
-                      KSHIM_MMU_READ | KSHIM_MMU_WRITE) != 0) {
-            status = -9;
-            goto failed;
-        }
-    }"""
-          new_fdt_rec = """        if (dt_size != 0U &&
-            map_range(dt_base, dt_size, KSHIM_MMU_NORMAL_WB,
-                      KSHIM_MMU_READ | KSHIM_MMU_WRITE) != 0) {
-            status = -9;
-            goto failed;
-        }
-        mMmu.fdt_base = dt_base;
-        mMmu.fdt_size = dt_size;
-    }"""
+          old_fdt_rec = "\n".join([
+              "        if (dt_size != 0U &&",
+              "            map_range(dt_base, dt_size, KSHIM_MMU_NORMAL_WB,",
+              "                      KSHIM_MMU_READ | KSHIM_MMU_WRITE) != 0) {",
+              "            status = -9;",
+              "            goto failed;",
+              "        }",
+              "    }",
+          ])
+          new_fdt_rec = "\n".join([
+              "        if (dt_size != 0U &&",
+              "            map_range(dt_base, dt_size, KSHIM_MMU_NORMAL_WB,",
+              "                      KSHIM_MMU_READ | KSHIM_MMU_WRITE) != 0) {",
+              "            status = -9;",
+              "            goto failed;",
+              "        }",
+              "        mMmu.fdt_base = dt_base;",
+              "        mMmu.fdt_size = dt_size;",
+              "    }",
+          ])
           assert old_fdt_rec in t, "fdt record pattern not found"
           t = t.replace(old_fdt_rec, new_fdt_rec, 1)
 
-          old_add = """    clean_range((uint64_t)(uintptr_t)mTables, sizeof(mTables));
-#if defined(__aarch64__)
-    __asm__ volatile("dsb sy\\ntlbi vmalle1\\ndsb sy\\nisb" ::: "memory");
-#endif"""
-          new_add = """    clean_range(base, size);
-    clean_range((uint64_t)(uintptr_t)mTables, sizeof(mTables));
-#if defined(__aarch64__)
-    if (current_el() == CURRENT_EL2)
-        __asm__ volatile("dsb sy\\ntlbi alle2\\ndsb sy\\nisb" ::: "memory");
-    else
-        __asm__ volatile("dsb sy\\ntlbi vmalle1\\ndsb sy\\nisb" ::: "memory");
-#endif"""
+          old_add = "\n".join([
+              "    clean_range((uint64_t)(uintptr_t)mTables, sizeof(mTables));",
+              "#if defined(__aarch64__)",
+              "    __asm__ volatile(\"dsb sy\\ntlbi vmalle1\\ndsb sy\\nisb\" ::: \"memory\");",
+              "#endif",
+          ])
+          new_add = "\n".join([
+              "    clean_range(base, size);",
+              "    clean_range((uint64_t)(uintptr_t)mTables, sizeof(mTables));",
+              "#if defined(__aarch64__)",
+              "    if (current_el() == CURRENT_EL2)",
+              "        __asm__ volatile(\"dsb sy\\ntlbi alle2\\ndsb sy\\nisb\" ::: \"memory\");",
+              "    else",
+              "        __asm__ volatile(\"dsb sy\\ntlbi vmalle1\\ndsb sy\\nisb\" ::: \"memory\");",
+              "#endif",
+          ])
           assert old_add in t, "kshim_mmu_add_region tlbi pattern not found"
           t = t.replace(old_add, new_add, 1)
 
@@ -405,28 +433,40 @@ jobs:
           main_path = [p for p in main_candidates if "vendor/kshim/src/core/main.c" in p.as_posix()][0]
           t = main_path.read_text(encoding="utf-8")
 
-          old_slots = """        if (runtime_fdt)
-            (void)dt_diagnostic_report_slots((void *)runtime_fdt, "pending",
-                                             "pending");"""
-          new_slots = """        /* Deferred until after select_image so FreeExec/UEFI never receives a mutated ABL DT. */"""
+          old_slots = "\n".join([
+              "        if (runtime_fdt)",
+              "            (void)dt_diagnostic_report_slots((void *)runtime_fdt, \"pending\",",
+              "                                             \"pending\");",
+          ])
+          new_slots = "\n".join([
+              "        /* Deferred until after select_image so FreeExec/UEFI never receives a mutated ABL DT. */",
+          ])
           assert old_slots in t, "dt_diagnostic_report_slots pattern not found"
           t = t.replace(old_slots, new_slots, 1)
 
-          old_sel = """        const MANIFEST_ENTRY *entry = view.entries[selected_index];"""
-          new_sel = """        const MANIFEST_ENTRY *entry = view.entries[selected_index];
-        if (runtime_fdt && entry->type != MF_ENTRY_TYPE_FREE_EXEC)
-            (void)dt_diagnostic_report_slots((void *)runtime_fdt, "pending",
-                                             "pending");"""
+          old_sel = "\n".join([
+              "        const MANIFEST_ENTRY *entry = view.entries[selected_index];",
+          ])
+          new_sel = "\n".join([
+              "        const MANIFEST_ENTRY *entry = view.entries[selected_index];",
+              "        if (runtime_fdt && entry->type != MF_ENTRY_TYPE_FREE_EXEC)",
+              "            (void)dt_diagnostic_report_slots((void *)runtime_fdt, \"pending\",",
+              "                                             \"pending\");",
+          ])
           assert old_sel in t, "selected entry pattern not found"
           t = t.replace(old_sel, new_sel, 1)
 
-          old_free = """        prepare_boot();
-        arm64_boot_image(linux_base + entry->offset + entry->entry_offset,
-                         selected_device_tree, kernel_arg1, kernel_arg2,
-                         kernel_arg3);"""
-          new_free = """        prepare_boot();
-        arm64_boot_image(linux_base + entry->offset + entry->entry_offset,
-                         selected_device_tree, 0, 0, 0);"""
+          old_free = "\n".join([
+              "        prepare_boot();",
+              "        arm64_boot_image(linux_base + entry->offset + entry->entry_offset,",
+              "                         selected_device_tree, kernel_arg1, kernel_arg2,",
+              "                         kernel_arg3);",
+          ])
+          new_free = "\n".join([
+              "        prepare_boot();",
+              "        arm64_boot_image(linux_base + entry->offset + entry->entry_offset,",
+              "                         selected_device_tree, 0, 0, 0);",
+          ])
           assert old_free in t, "FreeExec arm64_boot_image pattern not found"
           t = t.replace(old_free, new_free, 1)
 
@@ -436,10 +476,14 @@ jobs:
               assert old_em in t, "early_mmu pattern not found"
               t = t.replace(old_em, new_em, 1)
           elif diag_mode == "skip_menu_direct_uefi":
-              old_sm = """        uint32_t selected_index = select_image(&view, device_tree_address, linux_base,
-                                               &device_info);"""
-              new_sm = """        (void)select_image;
-        uint32_t selected_index = view.manifest->header.default_entry;"""
+              old_sm = "\n".join([
+                  "        uint32_t selected_index = select_image(&view, device_tree_address, linux_base,",
+                  "                                               &device_info);",
+              ])
+              new_sm = "\n".join([
+                  "        (void)select_image;",
+                  "        uint32_t selected_index = view.manifest->header.default_entry;",
+              ])
               assert old_sm in t, "select_image pattern not found"
               t = t.replace(old_sm, new_sm, 1)
 
